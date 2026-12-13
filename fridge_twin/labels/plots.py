@@ -43,7 +43,7 @@ COLORS = {  # label category -> colour (reference categorical palette, fixed ord
 UNMATCHED = "#ec4647"
 NAMES = {"top_up": "top-up", "cold_fill": "cold fill", "non_fill": "valve opening, not a fill",
          "boiloff": "boil-off cooling", "magnet_fill": "magnet fill (QT dewar)"}
-REVIEW_KINDS = ("blip", "stall", "no_response", "boiloff_transition")
+REVIEW_KINDS = ("blip", "stall", "no_response", "boiloff_transition", "production_kick")
 PAD = pd.Timedelta(minutes=90)
 
 
@@ -318,17 +318,28 @@ def _write_index(pdir: Path, ev: pd.DataFrame, day_files) -> None:
     (pdir / "index.md").write_text("\n".join(lines))
 
 
+def _review_key(df: pd.DataFrame) -> pd.Series:
+    """Rows are matched by start time (ids are renumbered when the labels change), with mentions kept
+    apart from events, so a verdict follows its event even if it becomes, say, a non-fill."""
+    group = df.kind.str.startswith("logbook_unmatched").map({True: "mention", False: "event"})
+    return df.start + "|" + group
+
+
 def _write_review(pdir: Path, ev: pd.DataFrame) -> None:
     path = pdir / "review.csv"
-    new = pd.DataFrame(dict(id=ev.id, load=ev.load, kind=ev.kind, start=ev.start.map(lambda t: f"{t:%Y-%m-%d %H:%M}"),
-                            end=ev.end.map(lambda t: f"{t:%Y-%m-%d %H:%M}"),
+    new = pd.DataFrame(dict(id=ev.id, load=ev.load, kind=ev.kind, start=ev.start.dt.strftime("%Y-%m-%d %H:%M"),
+                            end=ev.end.dt.strftime("%Y-%m-%d %H:%M"),
                             needs_confirmation=ev.needs_confirmation, logbook_ids=ev.logbook_ids.fillna(""),
                             plot=[f"events/{i}.png" for i in ev.id], verdict="", note=""))
     if path.exists():
-        old = pd.read_csv(path, dtype=str, keep_default_na=False).set_index("id")
+        old = pd.read_csv(path, dtype=str, keep_default_na=False)
+        old = old[(old.get("verdict", "") != "") | (old.get("note", "") != "")]
+        old = old.assign(kind=old.kind.str.replace(" (no longer labelled)", "", regex=False))
+        typed = old.set_index(_review_key(old))
+        key = _review_key(new)
         for col in ("verdict", "note"):
-            new[col] = new.id.map(old[col]).fillna("") if col in old else ""
-        gone = old[~old.index.isin(new.id) & ((old.get("verdict", "") != "") | (old.get("note", "") != ""))]
+            new[col] = key.map(typed[col]).fillna("")
+        gone = typed[~typed.index.isin(key)]
         if len(gone):  # keep verdicts on events that no longer exist, so nothing typed is lost
-            new = pd.concat([new, gone.reset_index().assign(kind=lambda d: d.kind + " (no longer labelled)")])
+            new = pd.concat([new, gone.assign(kind=gone.kind + " (no longer labelled)")])
     new.to_csv(path, index=False)

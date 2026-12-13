@@ -148,6 +148,19 @@ def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root
                                                              "reason", "logbook_ids"]]),
         "`feed` (sub-turn opening with the nose already full) and `production_feed` (continuous feed with the "
         "boosters on) rows are listed in `non_fills.csv`.\n",
+        "### Production kicks (excluded from fills for now)\n",
+        "In production, with the nose full and the valve already open on the continuous feed, the run valve "
+        f"is kicked up for at most {p['detect'].kick_max_minutes} min (bypass below "
+        f"{p['detect'].kick_max_bypass_turns} turns), usually right after Heat-Ex Bottom goes dry; Heat-Ex "
+        "Bottom comes back wet. Like Jun 13 2024 16:50 and 17:25. Operators sometimes log these as fills "
+        "(e.g. ECL #5493).\n",
+        _md(nf[nf.kind == "production_kick"][["non_fill_id", "load", "start", "end", "duration_min",
+                                              "max_run_turns", "max_bypass_turns", "logbook_ids"]]),
+        "Near misses, still labelled fills: production-mode openings with the nose already full that "
+        "last at most 10 min, or open the bypass, or start from a closed valve.\n",
+        _md(f[(f["mode"] == "production") & (f.nose_start_pct >= 99) & (f.duration_min <= 10)]
+            [["fill_id", "load", "start", "end", "duration_min", "max_run_turns", "max_bypass_turns",
+              "reached_target", "logbook_ids"]]),
         "## Logbook matching\n",
         f"{len(m)} fridge-fill mentions in the logbooks during the loads: "
         + ", ".join(f"{k} {v}" for k, v in m.match_kind.value_counts().items()) + ".\n",

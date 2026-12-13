@@ -20,6 +20,10 @@ Rules (thresholds in `Params`):
 5. A fill starting from a dry nose (<= `dry_nose_pct`) is a **cold fill**, otherwise a **top-up**.
    Target reached: Heat-Ex Top / Heat-Ex Bottom crossing `wet_ohm` by `settle_min` after the close.
    A top-up reaching Heat-Ex Top is an **overshoot**; a cold fill reaching it is by design.
+6. **Production kick** (excluded from fills for now): in production, with the nose full and the valve
+   already open on the continuous feed, the run valve is kicked up for <= `kick_max_minutes` (bypass
+   below `kick_max_bypass_turns`), usually right after Heat-Ex Bottom goes dry. It is a non-fill even
+   though Heat-Ex Bottom comes back wet (e.g. Jun 13 2024 16:50 and 17:25).
 
 The nose probe sometimes reads 100% while the resistors say the fridge is dry (e.g. Jul 6-7 2024):
 readings >= 99% with Ann-Plate Top below `nose_fault_ap_ohm` (dry-fridge reading ~1030 ohm; a full
@@ -56,6 +60,8 @@ class Params:
     nose_fault_ap_ohm: float = 1080.0
     dry_search_h: float = 6.0
     refill_search_h: float = 12.0
+    kick_max_minutes: int = 3
+    kick_max_bypass_turns: float = 0.5
 
 
 @dataclass
@@ -154,7 +160,13 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
         nose_rise, hxbot_rise = row.pop("nose_rise"), row.pop("hxbot_rise")
         dur, top = row["duration_min"], max(row["max_run_turns"], row["max_bypass_turns"])
         full = pd.notna(row["nose_start_pct"]) and row["nose_start_pct"] >= p.full_nose_pct
-        if full and top < p.feed_max_turns and dur > p.blip_max_minutes:
+        on_feed = float(valve.loc[a - 10 * MIN:a - 2 * MIN].median()) > p.open_turns
+        if (row["mode"] == "production" and full and on_feed and dur <= p.kick_max_minutes
+                and row["max_bypass_turns"] < p.kick_max_bypass_turns):
+            kind, reason = "production_kick", (
+                f"production kick: run valve up to {row['max_run_turns']:.1f} turns for {dur} min on top of the "
+                "continuous feed, nose already full (excluded from fills for now)")
+        elif full and top < p.feed_max_turns and dur > p.blip_max_minutes:
             kind, reason = "feed", (f"continuous feed: valve at most {top:.2f} turns for {dur} min "
                                     "with the nose already full (no fill target)")
         elif nose_rise >= p.arrival_nose_rise or hxbot_rise >= p.arrival_hxbot_rise:
@@ -174,7 +186,7 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
                 f"{_pct(row['nose_start_pct'])} -> {_pct(row['nose_end_pct'])}%, Heat-Ex Bottom not wet)")
         near_bo = [(s0, e0) for s0, e0 in bo_ivs
                    if a - p.boiloff_merge_gap_min * MIN <= e0 and b + p.boiloff_merge_gap_min * MIN >= s0]
-        if near_bo and kind != "feed":
+        if near_bo and kind not in ("feed", "production_kick"):
             kind = "boiloff_transition"
             reason = (f"valve open {dur} min next to boil-off cooling "
                       f"({near_bo[0][0]:%m-%d %H:%M}-{near_bo[0][1]:%H:%M}) with no liquid: entry/exit of that mode")
