@@ -89,7 +89,8 @@ def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params
     lo, hi = ld.start.min() - pad, ld.end.max() + pad
     entries = entries[(entries.date >= lo) & (entries.date <= hi)]
     events = pd.concat([fills[["fill_id", "start", "end"]],
-                        non_fills[non_fills.kind.isin(["stall", "no_response", "blip", "boiloff_transition", "production_kick"])]
+                        non_fills[non_fills.kind.isin(["stall", "no_response", "blip", "boiloff_transition", "production_kick",
+                                                         "vapour_cooling"])]
                         .rename(columns={"non_fill_id": "fill_id"})[["fill_id", "start", "end"]],
                         boil.rename(columns={"boiloff_id": "fill_id"})[["fill_id", "start", "end"]]]
                        ).sort_values("start").reset_index(drop=True)
