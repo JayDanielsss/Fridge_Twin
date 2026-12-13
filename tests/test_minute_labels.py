@@ -157,3 +157,17 @@ def test_card_prints_the_label_params():
     assert "`Params` (detect)" in text and "'nose_fault_ap_ohm': 1080.0" in text
     assert "`EpisodeParams` (episodes)" in text and "'max_episode_h': 20.0" in text
     assert _label_params(None) == []
+
+
+def test_label_counts_per_split_and_test_only():
+    from fridge_twin.dataset.card import label_counts
+    d = pd.DataFrame(dict(lbl__split=["train"] * 4 + ["test"] * 4,
+                          lbl__mode="hold",
+                          lbl__fill_id=["F1", "F1", None, "F2", None, "F3", "F3", None],
+                          lbl__fill_type=["top_up", "top_up", None, "cold_fill", None, "top_up", "top_up", None],
+                          lbl__nose_level_fault=[False] * 4 + [True, False, True, True]))
+    t = label_counts(d).set_index("label")
+    assert t.loc["lbl__fill_id", "train_events"] == 2 and t.loc["lbl__fill_id", "test_minutes"] == 2
+    assert t.loc["lbl__fill_type = cold_fill", "train_minutes"] == 1
+    assert t.loc["lbl__nose_level_fault", "test_events"] == 2 and t.loc["lbl__nose_level_fault", "test_only"]
+    assert not t.loc["lbl__fill_id", "test_only"]

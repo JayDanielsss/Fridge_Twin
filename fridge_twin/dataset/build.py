@@ -11,7 +11,7 @@ from ..labels.detect import Params
 from ..labels.pipeline import Labels, build as build_labels
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
-from .minute_labels import minute_labels, nose_fault, nose_stale
+from .minute_labels import STALE_MIN_MINUTES, minute_labels, nose_fault, nose_stale
 from .setpoint import SetpointParams, infer, mark_dry
 
 SPLITS = {"train": ("L06", "L07"), "test": ("L08",)}
@@ -42,7 +42,7 @@ DERIVED: list[ChannelSpec] = [
     _c("lbl__non_fill_kind", "", "labels:#1", "valve opening that was not a fill: blip / stall / feed / ..."),
     _c("lbl__boiloff_id", "", "labels:#1", "boil-off cooling interval id"),
     _c("lbl__excluded_reason", "", "labels:#1", "why the minute is outside an episode (#1 exclusions: production, quench, no_fill, atm_window, ...)"),
-    _c("lbl__nose_level_stale", "bool", "derived:nose", "nose level exactly flat >= 10 min mid-range (probe in HOLD, ~30 min updates; inferred)"),
+    _c("lbl__nose_level_stale", "bool", "derived:nose", f"nose level exactly flat >= {STALE_MIN_MINUTES} min mid-range (probe in HOLD, ~30 min updates; inferred)"),
     _c("lbl__nose_level_fault", "bool", "derived:nose", f"probe reads >= {Params().full_nose_pct:g} % while Ann-Plate Top reads dry (< {Params().nose_fault_ap_ohm:g} ohm): a false full reading"),
 ]
 

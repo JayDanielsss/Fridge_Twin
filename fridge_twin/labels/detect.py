@@ -27,8 +27,10 @@ Rules (thresholds in `Params`):
    though Heat-Ex Bottom comes back wet (e.g. Jun 13 2024 16:50 and 17:25).
 
 The nose probe sometimes reads 100% while the resistors say the fridge is dry (e.g. Jul 6-7 2024):
-readings >= 99% with Ann-Plate Top below `nose_fault_ap_ohm` (dry-fridge reading ~1030 ohm; a full
-nose in hold reads >= ~1130 ohm) are treated as invalid.
+readings >= `full_nose_pct` with Ann-Plate Top below `nose_fault_ap_ohm` are treated as invalid.
+Source of the threshold, train split only (ADR-0005): with the nose dry, Ann-Plate Top reads 1017-1050 ohm
+(L06 Jun 5-6 pumped empty, median 1019; L07 Jun 14-15 boil-off, median 1048); with the nose reading full it
+never reads below 1109 ohm in L06+L07. 1080 ohm sits between the two.
 """
 
 from __future__ import annotations
@@ -58,7 +60,7 @@ class Params:
     dry_nose_pct: float = 5.0
     wet_ohm: float = 1400.0
     settle_min: int = 10
-    nose_fault_ap_ohm: float = 1080.0
+    nose_fault_ap_ohm: float = 1080.0     # between dry (<= 1050) and full (>= 1109) in L06+L07; see module doc
     dry_search_h: float = 6.0
     next_fill_search_h: float = 12.0
     kick_max_minutes: int = 3

@@ -23,6 +23,10 @@ from ..labels.detect import Params
 
 MODES = ("hold", "production", "boiloff", "pump_off", "excluded", "no_data")
 EXCLUDED_REASONS = ("quench", "atm_window", "data_gap")
+# Source (ADR-0005, train split only): in L06+L07 the nose level is never flat for more than 5 min mid-range
+# (CONT), and the probe's HOLD updates come ~30 min apart, so flat runs last up to ~29 min. Any window from 6 to
+# 27 min gives the same labels; 10 leaves margin on both sides (a 30 min window would miss most HOLD runs).
+STALE_MIN_MINUTES = 10
 
 
 def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str], overlap_ok: bool = False) -> None:
@@ -67,12 +71,12 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
     return out
 
 
-def nose_stale(nose: pd.Series, min_minutes: int = 10) -> pd.Series:
+def nose_stale(nose: pd.Series, min_minutes: int = STALE_MIN_MINUTES) -> pd.Series:
     """True where the nose level repeats exactly for >= `min_minutes` while strictly between 0 and 100 %.
 
-    In HOLD the probe updates about every 30 min (Jul 6-7 2024 staircase: 04:42, 05:12, 05:42); in CONT a
-    falling level changes every few minutes (~0.37 % steps). The CONT/HOLD mode is not logged, so this is
-    inferred from the trace."""
+    In CONT a falling level changes every few minutes (~0.37 % steps; never flat > 5 min in L06+L07); in HOLD
+    the probe updates about every 30 min. The CONT/HOLD mode is not logged, so this is inferred from the trace.
+    See `STALE_MIN_MINUTES` and ADR-0005."""
     v = nose.to_numpy(float)
     change = np.r_[True, ~(np.abs(v[1:] - v[:-1]) <= 1e-6)]   # NaN counts as a change; tolerate float noise
     run_id = np.cumsum(change)
@@ -83,6 +87,7 @@ def nose_stale(nose: pd.Series, min_minutes: int = 10) -> pd.Series:
 
 def nose_fault(nose: pd.Series, ap_top: pd.Series, p: Params = Params()) -> pd.Series:
     """True where the probe reads full (>= `full_nose_pct`) while Ann-Plate Top reads dry
-    (< `nose_fault_ap_ohm`): a false 100 % (Jul 6-7 2024, Cernox 7 at 44-77 K). Same rule as #1."""
+    (< `nose_fault_ap_ohm`): a false 100 % (seen Jul 6-7 2024 in L08, Cernox 7 at 44-77 K). Same rule as #1;
+    the threshold's source is train-only (see `Params.nose_fault_ap_ohm`, ADR-0005)."""
     ap = ap_top.reindex(nose.index)
     return (nose >= p.full_nose_pct) & (ap < p.nose_fault_ap_ohm)

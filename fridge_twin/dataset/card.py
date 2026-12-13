@@ -16,7 +16,7 @@ import pandas as pd  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
 from .adapter import FRIDGE_100_SATURATION_TORR, FRIDGE_100_SWITCH_TORR  # noqa: E402
-from .minute_labels import MODES  # noqa: E402
+from .minute_labels import MODES, STALE_MIN_MINUTES  # noqa: E402
 from .vapour import SCALE_MIN  # noqa: E402
 
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
@@ -53,7 +53,7 @@ NOSE_PROBE = [
     "**Reads below zero when empty**, down to -5 %: 'Nose LHe level is -3%' (ECL #6181). Steps of ~0.37 %.",
     "**HOLD mode** updates about every 30 min (Jul 6-7 staircase: 04:42, 05:12, 05:42), CONT about every "
     "minute (Jun 17 fill). The mode is not recorded (the only logged nose-probe change is May 1, ECL #5124); "
-    "`lbl__nose_level_stale` marks flat runs >= 10 min between 0 and 100 %.",
+    f"`lbl__nose_level_stale` marks flat runs >= {STALE_MIN_MINUTES} min between 0 and 100 %.",
     "**No calibration**: what height 0 % and 100 % are is not documented and no offset change is logged. In "
     "the Jun 17 fill Ann-Plate Top went cold when the probe read only 31-37 %.",
     "**Unverifiable**: L06 Jun 6 20:00 - Jun 9 22:00 reads ~100 % almost throughout; the calibration insert "
@@ -90,6 +90,34 @@ def mode_minutes(d: pd.DataFrame) -> pd.DataFrame:
     """Minutes per `lbl__mode`, train and test as columns."""
     t = d.groupby("lbl__split").lbl__mode.value_counts().unstack(0, fill_value=0)
     return t.reindex(list(MODES), fill_value=0).rename_axis("mode").rename_axis(None, axis=1)
+
+
+def label_counts(d: pd.DataFrame) -> pd.DataFrame:
+    """How often each label fires per split: minutes, and events (distinct ids, or runs of a flag). Labels with a
+    few values get one row per value. `test_only` marks a label that never fires in train."""
+    rows = []
+    for c in [c for c in d.columns if c.startswith("lbl__") and c not in ("lbl__split", "lbl__mode")]:
+        s = d[c]
+        if pd.api.types.is_bool_dtype(s):
+            parts = {c: s}
+        elif c.endswith("_id") or pd.api.types.is_numeric_dtype(s):
+            parts = {c: s.notna()}
+        else:
+            parts = {f"{c} = {v}": s.eq(v) for v in sorted(s.dropna().unique())}
+        for name, hit in parts.items():
+            row = {"label": name}
+            for split, g in hit.groupby(d.lbl__split):
+                g = g.fillna(False).astype(bool)
+                ev = d.loc[g.index[g], c].nunique() if c.endswith("_id") else int((np.diff(np.r_[0, g.to_numpy(int)]) == 1).sum())
+                row[f"{split}_minutes"], row[f"{split}_events"] = int(g.sum()), int(ev)
+            rows.append(row)
+    t = pd.DataFrame(rows).fillna(0)
+    for c in t.columns[1:]:
+        t[c] = t[c].astype(int)
+    if "train_minutes" in t and "test_minutes" in t:
+        t["test_only"] = (t.train_minutes == 0) & (t.test_minutes > 0)
+    order = ["label"] + [f"{s}_{k}" for s in ("train", "test") for k in ("minutes", "events")] + ["test_only"]
+    return t[[c for c in order if c in t]]
 
 
 def _label_params(label_params: dict | None) -> list[str]:
@@ -133,6 +161,10 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "boiloff, production, pump_off, no_data, hold):\n", _md(mode_minutes(d)),
         "Small samples: cold fills and boil-off intervals are rare; Cernox (target temperature) exists only "
         "with the production insert, so L07 is the only training load with it.\n",
+        "## How often each label fires\n",
+        "Minutes and events (distinct ids, or separate runs of a flag) per split. A label that fires only in test "
+        "(`test_only`) cannot be checked on train; see ADR-0005 for the nose-probe flags.\n",
+        _md(label_counts(d)),
         "## Known bad and special channels\n", *[f"- {s}" for s in KNOWN_ISSUES], "",
         "## Nose level probe\n",
         "A rough level indicator between 0 and 100 %, and only with liquid in the fridge (checked against the "
