@@ -1,0 +1,213 @@
+"""Build every label table for the target loads (read-only on Data_Analaysis)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .. import sources as S
+from .detect import Detection, Params, bridge, detect, runs
+from .episodes import EpisodeParams, cut_episodes, load_quenches
+from .lhe import LheParams, operator_draw
+from .logbook import extract_mentions, match_mentions, plain
+
+MIN = pd.Timedelta(minutes=1)
+DEFAULT_LOADS = ("L06", "L07", "L08")
+BOILOFF_RE = re.compile(r"boil[- ]?off|vapou?rs?\b|equilibrium configuration|"
+                        r"keep(?:ing)? (?:the )?(?:ammonia|fridge|target|nh3)[^.]{0,40}(?:cool|cold)|"
+                        r"separa?tor[^.]{0,25}\b0 ?slm|closed? (?:the )?separa?tor|separa?tor (?:is |was )?closed",
+                        re.I)
+
+
+@dataclass
+class Labels:
+    loads: pd.DataFrame
+    frame: pd.DataFrame
+    detection: Detection
+    fills: pd.DataFrame
+    non_fills: pd.DataFrame
+    boiloff: pd.DataFrame
+    episodes: pd.DataFrame
+    exclusions: pd.DataFrame
+    mentions: pd.DataFrame
+    ambiguous: pd.DataFrame
+    magnet_fills: pd.DataFrame
+    params: dict = field(default_factory=dict)
+
+
+def _assign_load(df: pd.DataFrame, loads: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.insert(0, "load", None)
+    for _, ld in loads.iterrows():
+        df.loc[(df.start >= ld.start) & (df.start <= ld.end), "load"] = ld.load_id
+    return df[df.load.notna()].reset_index(drop=True)
+
+
+def _ids(df: pd.DataFrame, prefix: str, width: int, col: str) -> pd.DataFrame:
+    df = df.reset_index(drop=True)
+    df.insert(0, col, [f"{prefix}{i + 1:0{width}d}" for i in range(len(df))])
+    return df
+
+
+def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params: LheParams = LheParams(),
+          ep_params: EpisodeParams = EpisodeParams(), cache_dir: Path | None = None) -> Labels:
+    ld = S.target_loads(root, list(loads))
+    pad = pd.Timedelta(hours=12)
+    frame = S.minute_frame(root, ld.start.min() - pad, ld.end.max() + pad)
+    frame["pump"] = S.pump_states(root).reindex(frame.index).fillna("no data")
+    det = detect(frame, params)
+
+    fills = _ids(_assign_load(det.fills, ld), "F", 3, "fill_id")
+    non_fills = _ids(_assign_load(det.non_fills, ld), "N", 3, "non_fill_id")
+    boil = _ids(_assign_load(det.boiloff, ld), "B", 2, "boiloff_id")
+
+    # operator LHe draw
+    mf = S.magnet_fills(root)
+    spans = [(r.start, r.end + lhe_params.settle_min * MIN) for r in fills.itertuples()]
+    spans += [(r.start, r.end) for r in boil.itertuples()]
+    draws = []
+    for i, r in enumerate(fills.itertuples()):
+        others = [sp for j, sp in enumerate(spans) if j != i]
+        est = operator_draw(frame["mag_l"], r.start, r.end, mf, others, lhe_params)
+        draws.append(dict(operator_lhe_drawn_L=est.litres, lhe_method=est.method,
+                          magnet_slope_pre_L_per_h=est.slope_pre_l_per_h,
+                          magnet_slope_post_L_per_h=est.slope_post_l_per_h,
+                          magnet_fill_ids=est.magnet_fill_ids))
+    fills = pd.concat([fills, pd.DataFrame(draws, index=fills.index)], axis=1)
+
+    # logbook
+    cache = (cache_dir / "logbook_entries.json") if cache_dir else None
+    entries = S.logbook_entries(root, cache)
+    lo, hi = ld.start.min() - pad, ld.end.max() + pad
+    entries = entries[(entries.date >= lo) & (entries.date <= hi)]
+    events = pd.concat([fills[["fill_id", "start", "end"]],
+                        non_fills[non_fills.kind.isin(["stall", "no_response", "blip", "boiloff_transition"])]
+                        .rename(columns={"non_fill_id": "fill_id"})[["fill_id", "start", "end"]],
+                        boil.rename(columns={"boiloff_id": "fill_id"})[["fill_id", "start", "end"]]]
+                       ).sort_values("start").reset_index(drop=True)
+    mentions = match_mentions(extract_mentions(entries), events)
+    in_load = np.zeros(len(mentions), dtype=bool)
+    for l in ld.itertuples():   # only mentions about the loads' time (their own or stated time)
+        t = mentions.stated_start.fillna(mentions.ref_time)
+        in_load |= ((t >= l.start) & (t <= l.end + pd.Timedelta(hours=1))).to_numpy()
+    mentions = mentions[in_load].reset_index(drop=True)
+    mentions.insert(0, "mention_id", [f"M{i + 1:03d}" for i in range(len(mentions))])
+
+    def ids_for(event_id: str, kinds=("stated_time", "reference_time")):
+        hit = mentions[mentions.match_kind.isin(kinds) & mentions.matched_id.str.split(";").apply(
+            lambda xs: event_id in xs)]
+        return "; ".join(dict.fromkeys(hit.entry))
+
+    fills["logbook_ids"] = [ids_for(f) for f in fills.fill_id]
+    fills["confidence"] = ["stated" if ids_for(f, ("stated_time",)) else "inferred" for f in fills.fill_id]
+    non_fills["logbook_ids"] = [ids_for(n) for n in non_fills.non_fill_id]
+    boil["logbook_ids"] = [_boiloff_entries(entries, r.start, r.end) for r in boil.itertuples()]
+
+    # episodes
+    quenches = load_quenches()
+    episodes, exclusions = cut_episodes(frame, ld, fills, boil, quenches, ep_params)
+    fills["episode_id"] = ""
+    for r in episodes.itertuples():
+        for fid in filter(None, r.fill_ids.split(";")):
+            fills.loc[fills.fill_id == fid, "episode_id"] = r.episode_id
+
+    labels = Labels(ld, frame, det, fills, non_fills, boil, episodes, exclusions, mentions,
+                    pd.DataFrame(), mf, dict(detect=params, lhe=lhe_params, episodes=ep_params))
+    labels.ambiguous = find_ambiguous(labels, params)
+    return labels
+
+
+def _boiloff_entries(entries: pd.DataFrame, start, end) -> str:
+    win = entries[(entries.date >= start - pd.Timedelta(hours=6)) & (entries.date <= end + pd.Timedelta(hours=12))]
+    text = win.text.fillna("").map(plain) + " " + win.subject.fillna("")
+    hit = win[text.str.contains(BOILOFF_RE)]
+    return "; ".join(f"{r.log} #{r.id}" for r in hit.itertuples())
+
+
+# --------------------------------------------------------------------------- ambiguous cases
+
+def _t(ts) -> str:
+    return f"{ts:%Y-%m-%d %H:%M}" if pd.notna(ts) else "?"
+
+
+def find_ambiguous(lab: Labels, p: Params) -> pd.DataFrame:
+    rows = []
+
+    def add(case_id, kind, subject, detail, question):
+        rows.append(dict(case_id=case_id, kind=kind, subject=subject, detail=detail, question=question))
+
+    f = lab.fills
+    for load, grp in f[f["flags"].str.contains("nose_at_100_before_fill") & (f["mode"] == "hold")].groupby("load"):
+        add(f"G-{load}-nose100", "nose_full_at_start", ", ".join(grp.fill_id),
+            f"{len(grp)} hold-mode fills in {load} start with the nose probe already at 100%; they are "
+            "labelled top-ups because Heat-Ex Bottom went wet (liquid above the probe range).",
+            f"In load {load} (2024), operators often opened the run valve for a few minutes while the nose "
+            "level probe already read 100% (e.g. " + ", ".join(_t(t) for t in grp.start.head(4)) +
+            "). Were these top-ups to Heat-Ex Bottom, and why was the nose probe at 100%?")
+    for r in f.itertuples():
+        reasons = [x for x in r.flags.split(";") if x in ("long_fill", "slow_feed_below_1_turn",
+                                                           "nose_probe_implausible_at_start",
+                                                           "heatex_top_wet_before_fill")]
+        if r.reached_target == "none":
+            reasons.append("no_fill_target_reached")
+        if r.mode == "hold" and reasons:
+            add(r.fill_id, "fill_" + "+".join(reasons), f"{r.fill_id} {r.load} {_t(r.start)}-{r.end:%H:%M}",
+                f"{r.type}, {r.duration_min} min, nose {r.nose_start_pct}->{r.nose_end_pct}%, run/bypass "
+                f"{r.max_run_turns}/{r.max_bypass_turns} turns, target {r.reached_target}; flags {r.flags}",
+                f"What happened with the fridge (nose) fill between {_t(r.start)} and {r.end:%H:%M} on "
+                f"{r.start:%b %d} 2024 (run valve {r.max_run_turns} turns, bypass {r.max_bypass_turns} turns, "
+                f"nose {r.nose_start_pct}% -> {r.nose_end_pct}%)? Was it a normal top-up or cold fill?")
+    unknown = f[f.operator_lhe_drawn_L.isna()]
+    if len(unknown):
+        add("G-lhe-unknown", "lhe_unknown", ", ".join(unknown.fill_id),
+            f"{len(unknown)} fills have no operator LHe draw: " + "; ".join(
+                f"{k} {len(g)}" for k, g in unknown.groupby("lhe_method")),
+            "During June-July 2024, were the LHe amounts used by individual fridge (nose) fills ever logged, "
+            "especially fills done during or right after a magnet fill?")
+    odd = f[(f.operator_lhe_drawn_L < 0) | (f.operator_lhe_drawn_L > 25)]
+    if len(odd):
+        add("G-lhe-implausible", "lhe_implausible", ", ".join(odd.fill_id),
+            "draw below 0 L or above 25 L (magnet level reading noisy or disturbed): " + "; ".join(
+                f"{r.fill_id} {r.operator_lhe_drawn_L:+.1f} L" for r in odd.itertuples()),
+            "How many litres of LHe does a typical fridge top-up and a cold fill take from the magnet "
+            "(2024 logbook values)?")
+    for r in lab.non_fills[lab.non_fills.kind.isin(["stall", "no_response"])].itertuples():
+        add(r.non_fill_id, r.kind, f"{r.non_fill_id} {r.load} {_t(r.start)}-{r.end:%H:%M}", r.reason,
+            f"On {r.start:%b %d} 2024 between {r.start:%H:%M} and {r.end:%H:%M} the run/bypass valves were "
+            f"opened ({r.max_run_turns}/{r.max_bypass_turns} turns) but no liquid reached the nose. Was this a "
+            "failed fridge fill (fill stall), or something else?")
+    for r in lab.boiloff.itertuples():
+        if "nose_never_dry" in r.flags:
+            add(r.boiloff_id, "boiloff_nose_not_dry", f"{r.boiloff_id} {r.load} {_t(r.start)}-{r.end:%H:%M}",
+                "valves open with the separator below 3 slm, but the nose was never dry",
+                f"On {r.start:%b %d} 2024 from {r.start:%H:%M} to {r.end:%H:%M} the run/bypass valves were open "
+                "with the separator flow near 0 slm while the nose was not dry. Was this boil-off cooling, "
+                "or a fill done with the separator closed?")
+    m = lab.mentions
+    for r in m[(m.match_kind == "none") & m.stated_start.notna()].itertuples():
+        add(r.mention_id, "logbook_unmatched", f"{r.entry} ({_t(r.entry_time)})",
+            f"\"{r.text}\" (stated {_t(r.stated_start)}); nearest event {r.nearest_id} "
+            f"({r.nearest_offset_min:+.0f} min)",
+            f"{r.entry} says \"{r.text[:160]}\". The DAQ shows no fridge fill at {_t(r.stated_start)}; the "
+            f"nearest one is {r.nearest_offset_min:+.0f} min away. Was the logged time off, or was there no fill?")
+    # long valve-open spans with a dry fridge that are not boil-off cooling
+    fr, mode = lab.frame, lab.detection.minute_mode
+    dry_open = (mode.isin(["production_feed", "non_fill"])) & (fr["ap_top"] < p.nose_fault_ap_ohm)
+    for a, b in bridge(runs(dry_open), 30):
+        if (b - a) >= pd.Timedelta(hours=1) and any((a >= l.start) & (a <= l.end) for l in lab.loads.itertuples()):
+            add(f"D-{a:%m%d-%H%M}", "dry_open_not_boiloff", f"{_t(a)}-{_t(b)}",
+                "valves open with dry resistors (Ann-Plate Top < "
+                f"{p.nose_fault_ap_ohm:.0f} ohm) for {(b - a) / pd.Timedelta(hours=1):.1f} h, separator "
+                f"{fr.sep_flow.loc[a:b].median():.0f} slm, pump {fr.pump.loc[a:b].mode().iat[0]}: not labelled boil-off",
+                f"From {_t(a)} to {_t(b)} (2024) the fridge looks dry while the run/bypass valves were open and "
+                f"the separator was at ~{fr.sep_flow.loc[a:b].median():.0f} slm. Was the fridge in boil-off "
+                "cooling, a cooldown, or production? Why was the nose not filling?")
+    add("Q-windows", "quench_window_length", "quenches.csv",
+        "quench windows use a default length (soft +2 h, hard +6 h) after the logged quench time",
+        "After a soft or hard magnet quench in June-July 2024, how long did it take for the fridge and "
+        "magnet LHe level to return to normal hold operation?")
+    return pd.DataFrame(rows, columns=["case_id", "kind", "subject", "detail", "question"])

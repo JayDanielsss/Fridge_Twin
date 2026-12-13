@@ -1,0 +1,82 @@
+import pandas as pd
+import pytest
+
+from fridge_twin.labels.detect import Params, detect
+from tests.synthetic import add_blip, add_boiloff, add_top_up, hold_frame
+
+
+def T(s):
+    return pd.Timestamp(s).tz_localize("America/Chicago")
+
+
+def test_known_top_up_is_detected_as_top_up():
+    f = add_top_up(hold_frame(), "2024-06-17 01:23", minutes=18, nose_from=31.0)
+    res = detect(f)
+    assert len(res.fills) == 1
+    fill = res.fills.iloc[0]
+    assert fill.type == "top_up"
+    assert fill.start == T("2024-06-17 01:23")
+    assert fill.end == T("2024-06-17 01:40")
+    assert fill.nose_start_pct == pytest.approx(31.0, abs=1.5)
+    assert fill.nose_end_pct == pytest.approx(100.0)
+    assert fill.max_run_turns == 3.0
+    assert fill.reached_target == "heatex_bottom"
+    assert not fill.overshoot
+
+
+def test_run_valve_blip_is_not_a_fill_and_has_a_reason():
+    f = add_blip(hold_frame(), "2024-06-17 02:00", minutes=1, turns=0.9)
+    res = detect(f)
+    assert res.fills.empty
+    assert len(res.non_fills) == 1
+    nf = res.non_fills.iloc[0]
+    assert nf.kind == "blip"
+    assert "no liquid" in nf.reason
+
+
+def test_long_opening_without_liquid_is_a_fill_stall():
+    f = add_blip(hold_frame(), "2024-06-17 02:00", minutes=20, turns=3.0)
+    res = detect(f)
+    assert res.fills.empty
+    assert res.non_fills.iloc[0].kind == "stall"
+
+
+def test_top_up_reaching_heatex_top_is_an_overshoot():
+    f = add_top_up(hold_frame(), "2024-06-17 01:23", overshoot=True)
+    fill = detect(f).fills.iloc[0]
+    assert fill.reached_target == "heatex_top"
+    assert fill.overshoot
+
+
+def test_boiloff_is_a_mode_not_a_fill_and_the_refill_is_a_cold_fill():
+    f = add_boiloff(hold_frame(hours=8), "2024-06-17 02:00", hours=3)
+    res = detect(f)
+    assert len(res.boiloff) == 1
+    bo = res.boiloff.iloc[0]
+    assert bo.start == T("2024-06-17 02:00")
+    assert bo.end == T("2024-06-17 04:59")
+    assert bo.nose_dry_start == T("2024-06-17 01:00")
+    assert len(res.fills) == 1
+    fill = res.fills.iloc[0]
+    assert fill.start == T("2024-06-17 05:00")
+    assert fill.type == "cold_fill"
+    assert fill.reached_target == "heatex_top"
+    assert not fill.overshoot          # a cold fill reaching Heat-Ex Top is by design
+    assert bo.refilled_at == fill.start
+    assert fill.start <= bo.nose_dry_end <= fill.end
+
+
+def test_production_feed_is_not_a_fill():
+    f = hold_frame()
+    win = f.loc[T("2024-06-17 01:00"):T("2024-06-17 03:59")].index
+    f.loc[win, "rv"] = 0.5
+    f.loc[win, "pump"] = "boosters"
+    f.loc[win, "nose"] = 100.0
+    res = detect(f)
+    assert res.fills.empty
+    assert res.non_fills.iloc[0].kind == "production_feed"
+
+
+def test_params_are_overridable():
+    f = add_blip(hold_frame(), "2024-06-17 02:00", minutes=1, turns=0.9)
+    assert detect(f, Params(open_turns=1.0)).non_fills.empty
