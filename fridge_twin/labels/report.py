@@ -137,7 +137,12 @@ def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root
         "resistors say dry) overlapping the interval or the 6 h before it. `refilled_at`: the first fill "
         "after it went dry.\n",
         "## Episodes\n",
-        _md(lab.episodes),
+        _md(lab.episodes.drop(columns="over_max_reason")),
+        f"### Episodes longer than {p['episodes'].max_episode_h:g} h\n",
+        "An episode is cut only at a fill end that leaves a fill for the rest (so each starts with a full "
+        "nose), and a boil-off recovery is never split, so some run past the maximum:\n",
+        _md(lab.episodes[lab.episodes.over_max_reason != ""][["episode_id", "load", "episode_type", "duration_h",
+                                                               "over_max_reason"]]),
         "### Excluded windows\n",
         _md(lab.exclusions.groupby(["load", "reason"]).agg(windows=("start", "size"), hours=("duration_h", "sum"))
             .round(1).reset_index()),
@@ -225,7 +230,9 @@ level reading, and the draw is left empty (`magnet_fill_overlap`).
 unknown pump state, >= {e['atm_torr']:.0f} Torr (1 atm), magnet quenches (`quenches.csv`; +{e['soft_quench_h']:g} h
 soft, +{e['hard_quench_h']:g} h hard) and data gaps >= {e['gap_min']} min are excluded. The remaining stretches with
 a hold-mode fill are split at fill ends into pieces of {e['min_episode_h']:g}-{e['max_episode_h']:g} h where
-possible; stretches shorter than {e['min_stretch_h']:g} h or with no fill are listed as excluded.
+possible; stretches shorter than {e['min_stretch_h']:g} h or with no fill are listed as excluded. Boil-off cooling
+(and a fill straight after it) is never excluded as production; a stretch with boil-off but no hold-mode fill is
+one `boiloff` episode (a recovery), not split.
 
 **Logbook matching** (`fridge_twin/labels/logbook.py`). Fridge-fill lines are found in ELOG + ECL and their
 clock times read relative to the comment or entry time; a start line is matched to the fill start (up to 60 min

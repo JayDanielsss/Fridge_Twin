@@ -34,6 +34,7 @@ DERIVED: list[ChannelSpec] = [
     _c("lbl__split", "", "derived:split", "train (L06, L07) or test (L08)"),
     _c("lbl__mode", "", "labels:#1", "fridge mode, first match wins: excluded (quench, atm window, data gap) / boiloff / production / pump_off / no_data / hold"),
     _c("lbl__episode_id", "", "labels:#1", "episode id"),
+    _c("lbl__episode_type", "", "labels:#1", "episode type: hold / hold+boiloff / boiloff (a boil-off recovery)"),
     _c("lbl__fill_id", "", "labels:#1", "fill id"),
     _c("lbl__fill_type", "", "labels:#1", "top_up / cold_fill"),
     _c("lbl__fill_lhe_drawn_l", "L", "labels:#1", "operator LHe draw for the whole fill (on each of its minutes)"),

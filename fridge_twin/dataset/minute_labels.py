@@ -44,12 +44,12 @@ def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str], overlap_ok
 
 def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame:
     out = pd.DataFrame(index=index)
-    obj = ["lbl__episode_id", "lbl__fill_id", "lbl__fill_type", "lbl__non_fill_kind", "lbl__boiloff_id",
+    obj = ["lbl__episode_id", "lbl__episode_type", "lbl__fill_id", "lbl__fill_type", "lbl__non_fill_kind", "lbl__boiloff_id",
            "lbl__excluded_reason"]
     for c in obj:
         out[c] = pd.Series(None, index=index, dtype=object)
     out["lbl__fill_lhe_drawn_l"] = np.nan
-    _paint(out, lab.episodes, {"episode_id": "lbl__episode_id"})
+    _paint(out, lab.episodes, {"episode_id": "lbl__episode_id", "episode_type": "lbl__episode_type"})
     _paint(out, lab.fills, {"fill_id": "lbl__fill_id", "type": "lbl__fill_type",
                             "operator_lhe_drawn_L": "lbl__fill_lhe_drawn_l"})
     _paint(out, lab.non_fills, {"kind": "lbl__non_fill_kind"})

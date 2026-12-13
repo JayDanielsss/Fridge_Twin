@@ -17,7 +17,7 @@ def _lab(**kw):
     empty = dict(fills=pd.DataFrame(columns=["fill_id", "type", "start", "end", "operator_lhe_drawn_L", "episode_id"]),
                  non_fills=pd.DataFrame(columns=["non_fill_id", "kind", "start", "end"]),
                  boiloff=pd.DataFrame(columns=["boiloff_id", "start", "end"]),
-                 episodes=pd.DataFrame(columns=["episode_id", "start", "end"]),
+                 episodes=pd.DataFrame(columns=["episode_id", "episode_type", "start", "end"]),
                  exclusions=pd.DataFrame(columns=["start", "end", "reason"]))
     empty.update(kw)
     return SimpleNamespace(**empty)
@@ -37,7 +37,7 @@ def test_fill_minutes_are_inclusive():
 
 
 def test_episode_and_non_fill_and_boiloff_ids():
-    lab = _lab(episodes=pd.DataFrame(dict(episode_id=["E001"], start=[T("2024-06-17 00:00")], end=[T("2024-06-17 12:00")])),
+    lab = _lab(episodes=pd.DataFrame(dict(episode_id=["E001"], episode_type=["hold"], start=[T("2024-06-17 00:00")], end=[T("2024-06-17 12:00")])),
                non_fills=pd.DataFrame(dict(non_fill_id=["N001"], kind=["blip"], start=[T("2024-06-17 03:00")],
                                            end=[T("2024-06-17 03:01")])),
                boiloff=pd.DataFrame(dict(boiloff_id=["B01"], start=[T("2024-06-17 14:00")], end=[T("2024-06-17 15:00")])))
@@ -98,7 +98,7 @@ def test_float_noise_from_minute_averages_does_not_break_a_run():
 
 
 def test_touching_episodes_do_not_share_a_minute():
-    eps = pd.DataFrame(dict(episode_id=["E001", "E002"], start=[T("2024-06-17 00:00"), T("2024-06-17 10:18")],
+    eps = pd.DataFrame(dict(episode_id=["E001", "E002"], episode_type=["hold", "hold"], start=[T("2024-06-17 00:00"), T("2024-06-17 10:18")],
                             end=[T("2024-06-17 10:17"), T("2024-06-17 23:59")]))
     fills = pd.DataFrame(dict(fill_id=["F001"], type=["top_up"], start=[T("2024-06-17 10:00")],
                               end=[T("2024-06-17 10:17")], operator_lhe_drawn_L=[4.2], episode_id=["E001"]))
@@ -109,7 +109,7 @@ def test_touching_episodes_do_not_share_a_minute():
 
 
 def test_overlapping_intervals_of_one_kind_are_an_error():
-    eps = pd.DataFrame(dict(episode_id=["E001", "E002"], start=[T("2024-06-17 00:00"), T("2024-06-17 10:17")],
+    eps = pd.DataFrame(dict(episode_id=["E001", "E002"], episode_type=["hold", "hold"], start=[T("2024-06-17 00:00"), T("2024-06-17 10:17")],
                             end=[T("2024-06-17 10:17"), T("2024-06-17 23:59")]))
     import pytest
     with pytest.raises(ValueError, match="E001.*E002|overlap"):
