@@ -9,12 +9,15 @@
    Consecutive segments of the same mode whose levels are within that tolerance are merged (a fill or a
    short gap does not start a new plateau).
 3. A segment's set point is the median pressure, rounded (10 Torr above 100, 0.5 Torr above 10, else
-   0.1 Torr); the
-   temperature setpoint is its ITS-90 He-4 temperature. PID segments are `high` confidence when they last
-   `high_min_h` and their residual std is within `high_rel_std` of the set point, else `medium`; manual
-   plateaus are `low` (what the operator settled on, no set point logged).
-4. Every other minute (fills, gaps, transitions) carries the nearest earlier value (or the first one),
-   with confidence `carried`.
+   0.1 Torr); the temperature setpoint is its ITS-90 He-4 temperature. PID segments are `high` confidence when they last
+   `high_min_h` and their residual spread (1.4826 x MAD, robust to the regime edges) is within
+   `high_rel_std` of the set point, else `medium`; manual plateaus are `low` (what the operator settled
+   on, no set point logged). Ramps (spread above `ramp_rel_spread` x level, or a straight-line trend with
+   R^2 above `ramp_r2` moving faster than `ramp_rel_per_h` x level per hour) are `transition` segments: listed, but not used.
+4. Every other minute (fills, gaps, transitions) carries the nearest earlier segment (or the first one),
+   with confidence `carried`; pressure and temperature setpoints always come from the same segment, and the
+   pressure set point only while both that segment and the minute are under PID. A load with no usable
+   segment gets NaN with confidence `none`.
 
 Fridge pressure is the 100 Torr gauge below 100 Torr (better resolution), else the 1000 Torr gauge.
 """
@@ -40,6 +43,9 @@ class SetpointParams:
     min_segment_min: int = 30
     high_min_h: float = 2.0
     high_rel_std: float = 0.10
+    ramp_rel_spread: float = 0.5
+    ramp_r2: float = 0.5
+    ramp_rel_per_h: float = 0.25
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -104,6 +110,24 @@ def _split(pv: np.ndarray, p: SetpointParams) -> list[tuple[int, int]]:
     return bounds
 
 
+def _robust_spread(x: np.ndarray) -> float:
+    """1.4826 x MAD: a std that a few minutes of the neighbouring regime at a segment's edge cannot inflate."""
+    return float(1.4826 * np.median(np.abs(x - np.median(x))))
+
+
+def _is_transition(v: np.ndarray, sp: float, spread: float, p: SetpointParams) -> bool:
+    """A ramp, not a plateau: the spread is comparable to the level, or a straight-line trend explains most
+    of the variance and moves faster than `ramp_rel_per_h` x the level per hour (slow drift stays a plateau)."""
+    if sp <= 0 or spread > p.ramp_rel_spread * sp:
+        return True
+    x = np.arange(len(v), dtype=float)
+    if np.ptp(v) == 0:
+        return False
+    slope, icpt = np.polyfit(x, v, 1)
+    r2 = 1 - np.var(v - (slope * x + icpt)) / np.var(v)
+    return r2 > p.ramp_r2 and abs(slope) * 60 > p.ramp_rel_per_h * sp
+
+
 def infer(p1000: pd.Series, p100: pd.Series, gvb: pd.Series, suspended: pd.Series,
           params: SetpointParams = SetpointParams()) -> tuple[pd.DataFrame, pd.DataFrame]:
     idx = p1000.index
@@ -113,9 +137,6 @@ def infer(p1000: pd.Series, p100: pd.Series, gvb: pd.Series, suspended: pd.Serie
     pv_all = pr.to_numpy(float).copy()
     pv_all[sus] = np.nan
 
-    sp_torr = np.full(len(idx), np.nan)
-    temp = np.full(len(idx), np.nan)
-    conf = np.full(len(idx), None, dtype=object)
     pieces = []  # [mode, minute indices]
     for s, e, m in _runs(mode):
         if m == "unknown":
@@ -132,33 +153,40 @@ def infer(p1000: pd.Series, p100: pd.Series, gvb: pd.Series, suspended: pd.Serie
             else:
                 pieces.append([m, sel, level])
 
+    seg_of = np.full(len(idx), -1)  # minute -> index into segs, for minutes a usable segment covers
     segs = []
     for m, sel, level in pieces:
         sp = _round_sp(level)
         t = float(its90_t(sp))
-        resid = float(np.std(pv_all[sel] - sp))
-        if m == "pid":
-            high = len(sel) >= params.high_min_h * 60 and resid <= params.high_rel_std * sp
+        spread = _robust_spread(pv_all[sel] - sp)
+        if _is_transition(pv_all[sel], sp, spread, params):
+            c = "transition"
+        elif m == "pid":
+            high = len(sel) >= params.high_min_h * 60 and spread <= params.high_rel_std * sp
             c = "high" if high else "medium"
         else:
             c = "low"
-        if np.isfinite(t):
-            temp[sel], conf[sel] = t, c
-        if m == "pid":
-            sp_torr[sel] = sp
+        if np.isfinite(t) and c != "transition":
+            seg_of[sel] = len(segs)
         segs.append(dict(start=idx[sel[0]], end=idx[sel[-1]], mode=m, p_setpoint_torr=sp, temp_setpoint_k=t,
-                         confidence=c, n_minutes=len(sel), resid_std_torr=round(resid, 3)))
+                         confidence=c, n_minutes=len(sel), resid_spread_torr=round(spread, 3)))
 
+    # carry one segment id, so the pressure and temperature columns always come from the same segment
+    own = seg_of >= 0
+    carried_id = pd.Series(np.where(own, seg_of, np.nan), idx).ffill().bfill()
+    has = carried_id.notna().to_numpy()
+    sid = carried_id.fillna(-1).to_numpy(int)
+    seg_df = pd.DataFrame(segs, columns=["start", "end", "mode", "p_setpoint_torr", "temp_setpoint_k",
+                                         "confidence", "n_minutes", "resid_spread_torr"])
+    pick = lambda col: np.where(has, seg_df[col].to_numpy()[sid] if len(seg_df) else np.nan, np.nan)
     per = pd.DataFrame(index=idx)
     per["act__gvb_mode"] = mode
-    sp_s = pd.Series(sp_torr, idx).ffill()
-    per["act__gvb_p_setpoint_torr"] = sp_s.where(mode == "pid")
-    carried = pd.isna(conf)
-    per["ctx__temp_setpoint_k"] = pd.Series(temp, idx).ffill().bfill()
-    per["ctx__temp_setpoint_conf"] = np.where(carried, "carried", conf)
+    per["act__gvb_p_setpoint_torr"] = np.where((mode == "pid") & (pick("mode") == "pid"),
+                                               pick("p_setpoint_torr"), np.nan).astype(float)
+    per["ctx__temp_setpoint_k"] = pick("temp_setpoint_k").astype(float)
+    per["ctx__temp_setpoint_conf"] = np.where(own, pick("confidence"), np.where(has, "carried", "none"))
     per["ctx__temp_setpoint_suspended"] = sus
     per["obs__fridge_t_k"] = its90_t(pr.to_numpy(float))
-    segments = pd.DataFrame(segs, columns=["start", "end", "mode", "p_setpoint_torr", "temp_setpoint_k",
-                                           "confidence", "n_minutes", "resid_std_torr"])
+    segments = seg_df
     segments.insert(0, "segment_id", [f"S{i + 1:03d}" for i in range(len(segments))])
     return per, segments

@@ -97,7 +97,8 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "GV-bypass mode is inferred from its motion (PID = moving, manual = frozen); PID set points are "
         "fridge-pressure plateaus, converted to K with ITS-90 He-4. Confidence: `high` (PID, long, quiet), "
         "`medium` (PID, short or noisy), `low` (manual plateau), `carried` (fills, gaps, transitions: the "
-        "last value carried forward). Segments are in `setpoint_segments.csv`; plots in `plots/`.\n",
+        "last segment carried forward), `none` (no usable segment in the load). Ramps are listed in the segments "
+        "as `transition` but never used. Spread is 1.4826 x MAD. Segments are in `setpoint_segments.csv`; plots in `plots/`.\n",
         "Share of minutes by confidence (%):\n", _md(conf),
         "Segments:\n", _md(seg_summary),
         f"`SetpointParams`: `{params.as_dict()}`\n",

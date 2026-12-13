@@ -26,7 +26,7 @@ DERIVED: list[ChannelSpec] = [
     _c("ctx__insert", "", "timeline:target_loads", "insert type (production / calibration)"),
     _c("ctx__top_cup", "", "timeline:target_loads", "top-cup material"),
     _c("ctx__temp_setpoint_k", "K", "derived:setpoint", "inferred temperature setpoint (ITS-90 of the pressure plateau)"),
-    _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried"),
+    _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried / none"),
     _c("ctx__temp_setpoint_suspended", "bool", "derived:labels", "minute inside a fill (setpoint suspended)"),
     _c("obs__fridge_t_k", "K", "derived:its90", "nose bath temperature from fridge pressure via ITS-90 He-4"),
     _c("phys__te_measurement", "bool", "timeline:state_timeline", "TE measurement in progress (logbook)"),

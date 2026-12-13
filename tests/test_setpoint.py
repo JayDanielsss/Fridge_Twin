@@ -100,3 +100,40 @@ def test_high_pressure_set_point_rounds_to_10_torr():
     p, g = _pid(240, 597, 1)
     _, seg = _run(p, g)
     assert seg.p_setpoint_torr.iloc[0] == 600
+
+
+def test_pressure_and_temperature_setpoints_agree_when_carried():
+    """PID 600 Torr -> manual 1.6 Torr -> ramp back under PID: the carried columns must not contradict."""
+    from fridge_twin.dataset.vapour import its90_t
+    p1, g1 = _pid(200, 600, 5)
+    p2, g2 = np.full(120, 1.6), np.full(120, 0.058)
+    p3 = np.linspace(1.6, 600, 25)
+    g3 = 0.017 + 0.002 * np.sin(np.arange(25) / 3.0)
+    p4, g4 = _pid(200, 600, 5)
+    per, _ = _run(np.r_[p1, p2, p3, p4], np.r_[g1, g2, g3, g4])
+    both = per.act__gvb_p_setpoint_torr.notna()
+    assert both.any()
+    k_from_p = its90_t(per.act__gvb_p_setpoint_torr[both].to_numpy())
+    assert np.allclose(k_from_p, per.ctx__temp_setpoint_k[both].to_numpy(), atol=1e-6)
+
+
+def test_regime_edges_do_not_downgrade_a_quiet_hold():
+    p1, g1 = _pid(200, 600, 5)
+    p2, g2 = np.full(100, 1.6), np.full(100, 0.058)
+    _, seg = _run(np.r_[p1, p2], np.r_[g1, g2])
+    pid = seg[seg["mode"] == "pid"]
+    assert len(pid) == 1 and pid.confidence.iloc[0] == "high"
+
+
+def test_a_ramp_is_not_a_set_point():
+    n = 200
+    per, seg = _run(np.linspace(12, 755, n), np.full(n, 0.0))
+    assert (seg.confidence == "transition").all() and len(seg) >= 1
+    assert (per.ctx__temp_setpoint_conf != "low").all()
+
+
+def test_slow_drift_on_a_pumped_plateau_is_still_a_plateau():
+    n = 720   # 0.39 -> 0.34 Torr over 12 h, GV bypass frozen (L06 Jun 5-6)
+    per, seg = _run(np.linspace(0.39, 0.34, n), np.full(n, 0.058))
+    assert (seg.confidence == "low").all()
+    assert (per.ctx__temp_setpoint_conf == "low").mean() > 0.9
