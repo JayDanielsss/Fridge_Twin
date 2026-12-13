@@ -1,0 +1,17 @@
+channel,rank,exclude_reason
+obs__main_return_slm,1,
+obs__separator_top_ohm,3,
+obs__separator_bottom_ohm,4,
+obs__baffle_bottom_ohm,5,
+obs__baffle_top_ohm,6,
+obs__ann_plate_bar_ohm,7,
+obs__separator_return_torr,8,
+obs__main_return_1_psi,9,
+obs__main_return_2_psi,10,
+obs__return_manifold_psi,11,
+obs__roots_top_torr,12,
+obs__roots_middle_torr,13,
+obs__magret_bypass_return_slm,14,
+obs__magnet_return_slm,15,
+obs__ivc_torr,16,
+obs__he3_probe_torr,99,He-3 probe: not part of the He-4 fill loop

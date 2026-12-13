@@ -44,3 +44,17 @@ column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate 
 (polarization, TE periods, Cernox) and `lbl__` (fills, episodes, mode from #1). Also `columns.csv` (units and
 sources), `setpoint_segments.csv` (inferred GV-bypass mode, pressure set point and temperature setpoint, with
 confidence), `plots/setpoint_<load>.png` and `data_card.md` (counts per split, missing data, known bad channels).
+
+## Observation selection (phase 1, issue #3)
+
+```bash
+.venv/bin/python -m fridge_twin.obs_select                        # outputs/dataset/train.parquet -> outputs/obs_select/
+.venv/bin/python -m fridge_twin.obs_select --corr-threshold 0.9   # coarser clusters
+```
+
+Reads only `train.parquet` (L06 + L07; the test split is never opened), keeps hold-mode episode minutes and fill
+minutes, and clusters the candidate channels on max(|Pearson|, |Spearman|). It keeps one channel per cluster:
+must-keeps first, then the rank in `fridge_twin/obs_select/priority.csv`, then the highest PCA loading. PCA only
+describes the redundancy; PC scores are never observations. Writes `selection.csv`
+(`channel, cluster_id, kept, reason, max_abs_corr_with, corr_value, top_pc_loading`), `loadings.csv`,
+`redundancy_checks.csv`, `scree.png`, `dendrogram.png`, `report.md` and `adr-0003-draft.md`.

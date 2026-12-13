@@ -7,7 +7,7 @@ name = "fridge-twin"
 version = "0.1.0"
 description = "Modular digital twin of the SpinQuest polarized-target fridge, for training RL agents."
 requires-python = ">=3.11"
-dependencies = ["pandas>=2.0", "numpy", "pyarrow", "matplotlib"]
+dependencies = ["pandas>=2.0", "numpy", "pyarrow", "matplotlib", "scipy"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
@@ -18,6 +18,7 @@ include = ["fridge_twin*"]
 [tool.setuptools.package-data]
 "fridge_twin.labels" = ["*.csv"]
 "fridge_twin.dataset" = ["*.csv"]
+"fridge_twin.obs_select" = ["*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
