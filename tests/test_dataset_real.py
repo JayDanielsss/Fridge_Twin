@@ -1,0 +1,79 @@
+"""The episode dataset on the real L06-L08 data. Skipped when Data_Analaysis is not there."""
+
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from fridge_twin import sources as S
+
+try:
+    ROOT = S.data_root()
+except FileNotFoundError:
+    ROOT = None
+
+pytestmark = pytest.mark.skipif(ROOT is None, reason="Data_Analaysis store not available")
+CACHE = Path(__file__).resolve().parents[1] / "outputs" / "labels" / ".cache"
+MIN = pd.Timedelta(minutes=1)
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    from fridge_twin.dataset.build import build_dataset
+    out = tmp_path_factory.mktemp("ds")
+    paths = build_dataset(ROOT, ["L06", "L07", "L08"], out, cache_dir=CACHE)
+    return out, paths, pd.read_parquet(paths["train"]), pd.read_parquet(paths["test"])
+
+
+def test_no_l08_minute_in_train(built):
+    _, _, train, test = built
+    l08 = S.target_loads(ROOT, ["L08"]).iloc[0]
+    assert not ((train.index >= l08.start) & (train.index <= l08.end)).any()
+    assert set(train.lbl__split) == {"train"} and set(test.lbl__split) == {"test"}
+    assert set(train.ctx__load) == {"L06", "L07"} and set(test.ctx__load) == {"L08"}
+
+
+def test_rows_are_every_load_minute(built):
+    _, _, train, test = built
+    ld = S.target_loads(ROOT, ["L06", "L07", "L08"])
+    n = int(sum((r.end - r.start) / MIN + 1 for r in ld.itertuples()))
+    assert len(train) + len(test) == n
+    assert train.index.is_unique and test.index.is_unique
+    assert str(train.index.tz) == S.CENTRAL
+
+
+def test_columns_prefixed_and_documented(built):
+    out, _, train, _ = built
+    cols = pd.read_csv(out / "columns.csv")
+    assert set(train.columns) == set(cols.name)
+    assert all(c.split("__")[0] in ("act", "ctx", "obs", "phys", "lbl") for c in train.columns)
+
+
+def test_every_episode_minute_has_a_setpoint(built):
+    _, _, train, test = built
+    for df in (train, test):
+        ep = df[df.lbl__episode_id.notna()]
+        assert ep.ctx__temp_setpoint_k.notna().all()
+
+
+def test_physics_columns_present(built):
+    _, _, train, test = built
+    for c in ("phys__polarization_pct", "phys__te_measurement", "phys__cernox7_k"):
+        assert c in test.columns
+    assert test.phys__te_measurement.sum() > 0
+    assert test.phys__cernox7_k.notna().mean() > 0.5
+
+
+def test_fills_match_label_table(built):
+    _, _, train, test = built
+    from fridge_twin.labels.pipeline import build
+    lab = build(ROOT, cache_dir=CACHE)
+    got = set(pd.concat([train, test]).lbl__fill_id.dropna())
+    assert got == set(lab.fills.fill_id)
+
+
+def test_partial_build_writes_only_train(tmp_path):
+    from fridge_twin.dataset.build import build_dataset
+    paths = build_dataset(ROOT, ["L07"], tmp_path, cache_dir=CACHE)
+    assert (tmp_path / "train.parquet").exists() and not (tmp_path / "test.parquet").exists()
+    assert "test" not in paths
