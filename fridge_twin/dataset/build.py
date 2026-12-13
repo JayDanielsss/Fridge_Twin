@@ -32,7 +32,7 @@ DERIVED: list[ChannelSpec] = [
     _c("phys__te_measurement", "bool", "timeline:state_timeline", "fridge held for a TE measurement (logbook-confirmed list te_periods.csv, else timeline)"),
     _c("phys__te_confidence", "", "timeline:state_timeline", "TE window source: logbook (times in an entry) / data (window from data around a logged TE) / timeline confidence"),
     _c("lbl__split", "", "derived:split", "train (L06, L07) or test (L08)"),
-    _c("lbl__mode", "", "labels:#1", "fridge mode: boiloff / production / pump_off / no_data / hold"),
+    _c("lbl__mode", "", "labels:#1", "fridge mode, first match wins: excluded (quench, atm window, data gap) / boiloff / production / pump_off / no_data / hold"),
     _c("lbl__episode_id", "", "labels:#1", "episode id"),
     _c("lbl__fill_id", "", "labels:#1", "fill id"),
     _c("lbl__fill_type", "", "labels:#1", "top_up / cold_fill"),

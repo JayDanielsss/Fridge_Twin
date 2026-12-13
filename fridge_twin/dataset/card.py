@@ -14,6 +14,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
+from .minute_labels import MODES  # noqa: E402
 from .vapour import SCALE_MIN  # noqa: E402
 
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
@@ -75,12 +76,18 @@ def _per_load(d: pd.DataFrame) -> pd.DataFrame:
         te = int(np.sum(np.diff(np.r_[0, te_on]) == 1))
         rows.append({"load": load, "split": g.lbl__split.iloc[0], "insert": g.ctx__insert.iloc[0],
                      "minutes": len(g), "start": f"{g.index[0]:%Y-%m-%d %H:%M}", "end": f"{g.index[-1]:%Y-%m-%d %H:%M}",
-                     **{f"h_{m}": hours.get(m, 0.0) for m in ("hold", "production", "boiloff", "pump_off", "no_data")},
+                     **{f"h_{m}": hours.get(m, 0.0) for m in MODES},
                      "h_in_episodes": round(g.lbl__episode_id.notna().sum() / 60, 1),
                      "episodes": g.lbl__episode_id.nunique(), "top_up": fills.get("top_up", 0),
                      "cold_fill": fills.get("cold_fill", 0), "boiloff_intervals": g.lbl__boiloff_id.nunique(),
                      "te_periods": int(te), "cernox7_%": round(100 * g.phys__cernox7_k.notna().mean(), 1)})
     return pd.DataFrame(rows)
+
+
+def mode_minutes(d: pd.DataFrame) -> pd.DataFrame:
+    """Minutes per `lbl__mode`, train and test as columns."""
+    t = d.groupby("lbl__split").lbl__mode.value_counts().unstack(0, fill_value=0)
+    return t.reindex(list(MODES), fill_value=0).rename_axis("mode").rename_axis(None, axis=1)
 
 
 def _missing(d: pd.DataFrame, columns: pd.DataFrame) -> pd.DataFrame:
@@ -110,6 +117,8 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "observations, `phys__` physics observables (not agent observations in phase 1), `lbl__` labels.\n",
         "## Loads\n", _md(loads),
         "## Counts per split\n", _md(split_counts),
+        "Minutes per `lbl__mode` (first match wins: `excluded` = quench, atmosphere or data-gap window; then "
+        "boiloff, production, pump_off, no_data, hold):\n", _md(mode_minutes(d)),
         "Small samples: cold fills and boil-off intervals are rare; Cernox (target temperature) exists only "
         "with the production insert, so L07 is the only training load with it.\n",
         "## Known bad and special channels\n", *[f"- {s}" for s in KNOWN_ISSUES], "",

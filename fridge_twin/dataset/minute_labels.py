@@ -1,9 +1,17 @@
 """Turn #1's interval labels (fills, non-fills, boil-off, episodes, exclusions) into per-minute columns.
 
 Every interval is closed ([start, end], both minutes included), the convention #1's tables use. Intervals of
-one kind (episodes, fills, non-fills, boil-off) never share a minute; `_paint` raises if they do. `lbl__mode` is the fridge's operating mode, priority boiloff > production (boosters on) >
-pump_off > no_data > hold. #1's exclusions (production, quench, no fill, ...) say why a minute is outside an
-episode, not a mode, so they go in `lbl__excluded_reason` only.
+one kind (episodes, fills, non-fills, boil-off) never share a minute; `_paint` raises if they do.
+
+`lbl__mode` (`MODES`), first match wins:
+    excluded     inside a quench, atmosphere or data-gap exclusion (`EXCLUDED_REASONS`): not normal operation
+    boiloff      boil-off cooling
+    production   boosters on
+    pump_off     pump stack off (e.g. the Jun 18 / Jun 20 LCW shutdowns)
+    no_data      pump-stack state unknown
+    hold         everything else
+`no_fill`, `fragment` and `partial_fill` exclusions are hold-mode time that is not cut into an episode, so they
+stay `hold`; `lbl__excluded_reason` says why each minute is outside an episode.
 """
 
 from __future__ import annotations
@@ -12,6 +20,9 @@ import numpy as np
 import pandas as pd
 
 from ..labels.detect import Params
+
+MODES = ("hold", "production", "boiloff", "pump_off", "excluded", "no_data")
+EXCLUDED_REASONS = ("quench", "atm_window", "data_gap")
 
 
 def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str], overlap_ok: bool = False) -> None:
@@ -47,9 +58,12 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
     out["lbl__fill_lhe_drawn_l"] = out["lbl__fill_lhe_drawn_l"].astype(float)
 
     p = pump.reindex(index).fillna("no data")
+    excluded = np.zeros(len(index), bool)
+    for r in lab.exclusions[lab.exclusions.reason.isin(EXCLUDED_REASONS)].itertuples():
+        excluded |= (index >= r.start) & (index <= r.end)
     out["lbl__mode"] = np.select(
-        [out.lbl__boiloff_id.notna(), p.eq("boosters"), p.eq("off"), p.eq("no data")],
-        ["boiloff", "production", "pump_off", "no_data"], default="hold")
+        [excluded, out.lbl__boiloff_id.notna(), p.eq("boosters"), p.eq("off"), p.eq("no data")],
+        ["excluded", "boiloff", "production", "pump_off", "no_data"], default="hold")
     return out
 
 

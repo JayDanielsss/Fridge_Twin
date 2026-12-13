@@ -58,8 +58,8 @@ def test_mode_priority():
                                             reason=["atm_window"])))
     out = minute_labels(IDX, lab, pump)
     m = out.lbl__mode
-    # an exclusion (outside an episode) is not a fridge mode: it stays in lbl__excluded_reason
-    assert m[T("2024-06-17 14:35")] == "boiloff" and out.lbl__excluded_reason[T("2024-06-17 14:35")] == "atm_window"
+    # a quench, atm or data-gap exclusion makes the minute `excluded`, above every other mode
+    assert m[T("2024-06-17 14:35")] == "excluded" and out.lbl__excluded_reason[T("2024-06-17 14:35")] == "atm_window"
     assert m[T("2024-06-17 22:05")] == "pump_off"
     assert m[T("2024-06-17 14:10")] == "boiloff"
     assert m[T("2024-06-17 05:30")] == "production"
@@ -114,3 +114,36 @@ def test_overlapping_intervals_of_one_kind_are_an_error():
     import pytest
     with pytest.raises(ValueError, match="E001.*E002|overlap"):
         minute_labels(IDX, _lab(episodes=eps), PUMP)
+
+
+def test_exclusions_that_make_a_minute_excluded():
+    rs = ["quench", "atm_window", "data_gap", "no_fill", "fragment", "partial_fill", "production"]
+    hours = range(1, 2 * len(rs), 2)
+    ex = pd.DataFrame(dict(start=[T(f"2024-06-17 {h:02d}:00") for h in hours],
+                           end=[T(f"2024-06-17 {h:02d}:30") for h in hours], reason=rs))
+    out = minute_labels(IDX, _lab(exclusions=ex), PUMP)
+    got = {r: out.lbl__mode[T(f"2024-06-17 {h:02d}:10")] for r, h in zip(rs, hours)}
+    # no_fill / fragment / partial_fill are hold-mode time that is not cut into an episode
+    assert got == dict(quench="excluded", atm_window="excluded", data_gap="excluded", no_fill="hold",
+                       fragment="hold", partial_fill="hold", production="hold")
+    assert set(out.lbl__mode) <= {"hold", "production", "boiloff", "pump_off", "excluded", "no_data"}
+
+
+def test_a_quench_beats_the_pump_state_and_boiloff():
+    pump = PUMP.copy()
+    pump[T("2024-06-17 05:00"):T("2024-06-17 06:00")] = "boosters"
+    lab = _lab(boiloff=pd.DataFrame(dict(boiloff_id=["B01"], start=[T("2024-06-17 14:00")], end=[T("2024-06-17 15:00")])),
+               exclusions=pd.DataFrame(dict(start=[T("2024-06-17 05:30"), T("2024-06-17 14:30")],
+                                            end=[T("2024-06-17 05:40"), T("2024-06-17 14:40")],
+                                            reason=["quench", "quench"])))
+    m = minute_labels(IDX, lab, pump).lbl__mode
+    assert m[T("2024-06-17 05:35")] == "excluded" and m[T("2024-06-17 05:45")] == "production"
+    assert m[T("2024-06-17 14:35")] == "excluded" and m[T("2024-06-17 14:45")] == "boiloff"
+
+
+def test_mode_minutes_per_split():
+    from fridge_twin.dataset.card import mode_minutes
+    d = pd.DataFrame(dict(lbl__split=["train"] * 3 + ["test"], lbl__mode=["hold", "hold", "excluded", "boiloff"]))
+    t = mode_minutes(d)
+    assert t.loc["hold", "train"] == 2 and t.loc["excluded", "train"] == 1 and t.loc["boiloff", "test"] == 1
+    assert t.loc["pump_off"].sum() == 0
