@@ -112,3 +112,42 @@ def test_inserts_not_candidates():
     assert not set(c) & set(D.INSERT_CHANNELS)
     assert {"act__rv_pos_turns", "act__rv_cmd_turns", "act__gvb_pos_turns", "obs__fridge_t_k"} <= set(c)
     assert not any(x.startswith("ctx__") for x in c)
+
+
+# --- Task 2: clustering and PCA -------------------------------------------------------------------
+from fridge_twin.obs_select import analysis as A  # noqa: E402
+
+
+def test_cluster_groups_monotone_copies():
+    a = RNG.normal(size=500)
+    X = pd.DataFrame({"a": a, "a_lin": 2 * a + 1, "a_exp": np.exp(a), "b": RNG.normal(size=500)})
+    ids, Z = A.cluster(A.spearman_abs(X), 0.95)
+    assert ids["a"] == ids["a_lin"] == ids["a_exp"] != ids["b"]
+    assert Z.shape == (3, 4) and ids.min() == 1
+
+
+def test_threshold_flag_splits():
+    a = RNG.normal(size=2000)
+    X = pd.DataFrame({"a": a, "c": a + RNG.normal(0, 0.45, 2000)})
+    rho = A.spearman_abs(X).loc["a", "c"]
+    assert 0.85 < rho < 0.95
+    assert A.cluster(A.spearman_abs(X), 0.85)[0].nunique() == 1
+    assert A.cluster(A.spearman_abs(X), 0.95)[0].nunique() == 2
+
+
+def test_pca_n95_rank_two():
+    f1, f2 = RNG.normal(size=(2, 1000))
+    X = pd.DataFrame({f"c{i}": (f1 if i < 3 else f2) * (i + 1) + RNG.normal(0, 0.01, 1000) for i in range(6)})
+    X = (X - X.mean()) / X.std(ddof=0)
+    r = A.pca(X)
+    assert r.n95 == 2
+    assert np.isclose(r.explained.sum(), 1.0)
+    assert list(r.loadings.index) == list(X.columns) and list(r.loadings.columns[:2]) == ["PC1", "PC2"]
+
+
+def test_pca_has_no_scores():
+    from dataclasses import fields
+    X = pd.DataFrame(RNG.normal(size=(50, 3)), columns=list("xyz"))
+    r = A.pca(X)
+    assert {f.name for f in fields(r)} == {"explained", "loadings", "n95"}
+    assert not hasattr(r, "scores")
