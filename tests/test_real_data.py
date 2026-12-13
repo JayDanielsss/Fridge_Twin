@@ -86,3 +86,9 @@ def test_review_plots_are_written_and_review_csv_keeps_verdicts(lab, tmp_path):
     _write_review(pdir, renumbered)
     moved = pd.read_csv(pdir / "review.csv", dtype=str, keep_default_na=False).set_index("id")
     assert moved.loc["F046", "verdict"] == "ok" and "F047" not in moved.index
+
+
+def test_every_report_check_passes(lab):
+    from fridge_twin.labels.report import _checks
+    chk = _checks(lab)
+    assert len(chk) == 4 and (chk.result == "pass").all(), chk.to_string()

@@ -120,6 +120,14 @@ def label_counts(d: pd.DataFrame) -> pd.DataFrame:
     return t[[c for c in order if c in t]]
 
 
+def _rag_status(asked: pd.DataFrame | None) -> list[str]:
+    if asked is None or asked.empty:
+        return []
+    t = asked.assign(answer=[f"cached {a}" if a else "not yet consulted (run --ask-rag)" for a in asked.asked_at])
+    return ["\nLogbook RAG questions behind this section and the set-point notes:\n",
+            _md(t[["case_id", "answer"]])]
+
+
 def _label_params(label_params: dict | None) -> list[str]:
     """The #1 label parameters used for the build (detect.Params, EpisodeParams, LheParams)."""
     if not label_params:
@@ -138,7 +146,8 @@ def _missing(d: pd.DataFrame, columns: pd.DataFrame) -> pd.DataFrame:
 
 
 def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns: pd.DataFrame, out: Path,
-               argv, params, data_root: Path, label_params: dict | None = None) -> Path:
+               argv, params, data_root: Path, label_params: dict | None = None,
+               rag_asked: pd.DataFrame | None = None) -> Path:
     d = pd.concat(frames.values()).sort_index()
     loads = _per_load(d)
     conf = (d.groupby("ctx__load").ctx__temp_setpoint_conf.value_counts(normalize=True).mul(100).round(1)
@@ -168,11 +177,13 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "## Known bad and special channels\n", *[f"- {s}" for s in KNOWN_ISSUES], "",
         "## Nose level probe\n",
         "A rough level indicator between 0 and 100 %, and only with liquid in the fridge (checked against the "
-        "logbook RAG; answer cached in `outputs/dataset/rag_answers.json`).\n",
+        "logbook RAG: `python -m fridge_twin.dataset --ask-rag` asks the questions in "
+        "`fridge_twin/dataset/rag_questions.csv` and caches the answers in `rag_answers.json` next to this card).\n",
         *[f"- {s}" for s in NOSE_PROBE],
         f"\nFlagged minutes: fault {int(d.lbl__nose_level_fault.sum())}, stale (HOLD) "
         f"{int(d.lbl__nose_level_stale.sum())}, reading exactly 100 % "
         f"{round(100 * d.obs__nose_lhe_pct.ge(99.95).mean(), 1)} % of all minutes.\n",
+        *_rag_status(rag_asked),
         "## Temperature setpoint\n",
         "GV-bypass mode is inferred from its motion (PID = moving, manual = frozen); PID set points are "
         "fridge-pressure plateaus, converted to K with ITS-90 He-4. Confidence: `high` (PID, long, quiet), "

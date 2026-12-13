@@ -9,12 +9,18 @@ import pandas as pd
 
 from ..labels.detect import Params
 from ..labels.pipeline import Labels, build as build_labels
+from ..labels.rag import RagCache
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
 from .minute_labels import STALE_MIN_MINUTES, minute_labels, nose_fault, nose_stale
 from .setpoint import SetpointParams, infer, mark_dry
 
 SPLITS = {"train": ("L06", "L07"), "test": ("L08",)}
+RAG_QUESTIONS = Path(__file__).with_name("rag_questions.csv")   # set-point and nose-probe questions for the RAG
+
+
+def rag_questions(path: Path = RAG_QUESTIONS) -> pd.DataFrame:
+    return pd.read_csv(path, dtype=str)
 
 DERIVED: list[ChannelSpec] = [
     _c("act__gvb_mode", "", "derived:setpoint", "GV bypass mode inferred from its motion: pid / manual / unknown"),
@@ -116,6 +122,10 @@ def build_dataset(root: Path, loads, out: Path, cache_dir: Path | None = None,
     segments = pd.concat(segs, ignore_index=True)
     segments.to_csv(paths["segments"], index=False)
     merged = {k: pd.concat(v).sort_index() for k, v in frames.items()}
-    paths["card"] = write_card(merged, segments, columns_table(), out, argv, sp, root, label_params=lab.params)
+    rag = RagCache(out / "rag_answers.json")
+    asked = rag_questions().assign(asked_at=lambda q: [(rag.get(c, t) or {}).get("asked_at", "")
+                                                       for c, t in zip(q.case_id, q.question)])
+    paths["card"] = write_card(merged, segments, columns_table(), out, argv, sp, root, label_params=lab.params,
+                               rag_asked=asked)
     paths["plots"] = write_plots(merged, out)[0].parent
     return paths

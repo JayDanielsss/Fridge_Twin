@@ -99,9 +99,16 @@ def _checks(lab: Labels) -> pd.DataFrame:
                      "pass" if len(bo) and fills_in.empty else "FAIL",
                      "; ".join(f"{x.boiloff_id} {x.start:%m-%d %H:%M}-{x.end:%m-%d %H:%M}" for x in bo.itertuples())
                      or "no boil-off found"))
+    # ECL #5867 logs a fill started 08:31 and finished 09:33; the DAQ shows the Jun 26 fill at ~10:01-10:31, so
+    # both lines must be there, each matched to that fill or listed unmatched with it as the nearest event
     e = m[m.entry == "ECL #5867"]
-    rows.append(("ECL #5867 (Jun 26) is matched or listed as unmatched",
-                 "pass" if len(e) else "FAIL",
+    j26 = f[(f.start >= T("2024-06-26 08:00")) & (f.start <= T("2024-06-26 11:00"))]
+    stated = sorted(e.stated_start.dropna().dt.strftime("%H:%M"))
+    ok = (stated == ["08:31", "09:33"] and len(j26) == 1
+          and all(j26.fill_id.iloc[0] in (r.matched_id or "").split(";") or
+                  (r.match_kind == "none" and r.nearest_id == j26.fill_id.iloc[0]) for r in e.itertuples()))
+    rows.append(("ECL #5867 (Jun 26) start 08:31 and end 09:33 lines are matched to, or listed with, the Jun 26 fill",
+                 "pass" if ok else "FAIL",
                  "; ".join(f"{r.match_kind} {r.matched_id or ''} (nearest {r.nearest_id} {r.nearest_offset_min:+.0f} min)"
                            if r.match_kind == "none" else f"{r.match_kind} {r.matched_id}" for r in e.itertuples())))
     return pd.DataFrame(rows, columns=["check", "result", "detail"])

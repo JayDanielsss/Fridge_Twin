@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from fridge_twin import sources as S
-from fridge_twin.dataset.adapter import GROUPS
+from fridge_twin.dataset.adapter import FRIDGE_100_SATURATION_TORR, GROUPS
 
 try:
     ROOT = S.data_root()
@@ -14,15 +14,12 @@ except FileNotFoundError:
     ROOT = None
 
 pytestmark = pytest.mark.skipif(ROOT is None, reason="Data_Analaysis store not available")
-CACHE = Path(__file__).resolve().parents[1] / "outputs" / "labels" / ".cache"
 MIN = pd.Timedelta(minutes=1)
 
 
 @pytest.fixture(scope="module")
-def built(tmp_path_factory):
-    from fridge_twin.dataset.build import build_dataset
-    out = tmp_path_factory.mktemp("ds")
-    paths = build_dataset(ROOT, ["L06", "L07", "L08"], out, cache_dir=CACHE)
+def built(real_dataset):
+    out, paths = real_dataset
     return out, paths, pd.read_parquet(paths["train"]), pd.read_parquet(paths["test"])
 
 
@@ -48,6 +45,27 @@ def test_columns_prefixed_and_documented(built):
     cols = pd.read_csv(out / "columns.csv")
     assert set(train.columns) == set(cols.name)
     assert all(c.split("__")[0] in GROUPS for c in train.columns)
+    assert (cols.group == cols.name.str.split("__").str[0]).all()
+    assert cols.description.notna().all() and cols.source.notna().all()
+
+
+def test_channel_values_are_physical(built):
+    """Each core channel stays inside what its sensor can read (catches a swapped or rescaled channel).
+    The pressure gauges read a little below 0 at vacuum (offset)."""
+    _, _, train, test = built
+    d = pd.concat([train, test])
+    ranges = {"obs__nose_lhe_pct": (-10, 110), "act__rv_pos_turns": (-0.5, 10), "act__bv_pos_turns": (-0.5, 10),
+              "obs__fridge_1000_torr": (-1, 800), "obs__fridge_100_torr": (-1, FRIDGE_100_SATURATION_TORR + 1),
+              "obs__ann_plate_top_ohm": (500, 3000), "obs__heat_ex_bottom_ohm": (500, 3000),
+              "obs__separator_return_slm": (-1, 200), "der__fridge_t_k": (0.9, 5.3),
+              "ctx__magnet_lhe_l": (0, 200)}
+    for c, (lo, hi) in ranges.items():
+        v = d[c].dropna()
+        assert len(v) > 0.5 * len(d), c
+        assert v.between(lo, hi).all(), (c, v.min(), v.max())
+    # Fridge/100 agrees with Fridge/1000 where both read
+    both = d[(d.obs__fridge_100_torr > 20) & (d.obs__fridge_100_torr < 90)]
+    assert ((both.obs__fridge_100_torr - both.obs__fridge_1000_torr).abs() < 5).mean() > 0.95
 
 
 def test_every_episode_minute_has_a_setpoint(built):
@@ -65,17 +83,17 @@ def test_physics_columns_present(built):
     assert test.phys__cernox7_k.notna().mean() > 0.5
 
 
-def test_fills_match_label_table(built):
+def test_fills_match_label_table(built, logbook_cache):
     _, _, train, test = built
     from fridge_twin.labels.pipeline import build
-    lab = build(ROOT, cache_dir=CACHE)
+    lab = build(ROOT, cache_dir=logbook_cache)
     got = set(pd.concat([train, test]).lbl__fill_id.dropna())
     assert got == set(lab.fills.fill_id)
 
 
-def test_partial_build_writes_only_train(tmp_path):
+def test_partial_build_writes_only_train(tmp_path, logbook_cache):
     from fridge_twin.dataset.build import build_dataset
-    paths = build_dataset(ROOT, ["L07"], tmp_path, cache_dir=CACHE)
+    paths = build_dataset(ROOT, ["L07"], tmp_path, cache_dir=logbook_cache)
     assert (tmp_path / "train.parquet").exists() and not (tmp_path / "test.parquet").exists()
     assert "test" not in paths
 
