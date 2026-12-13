@@ -14,11 +14,11 @@ import pandas as pd  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 from scipy.cluster.hierarchy import dendrogram, leaves_list  # noqa: E402
 
-from ..dataset.card import _md  # noqa: E402
+from ..dataset.adapter import FRIDGE_100_SATURATION_TORR as SAT  # noqa: E402
+from ..util import md_table, short_name  # noqa: E402
 from .analysis import PCAResult, pc_channel_corr, signed_corr  # noqa: E402
 from .data import MUST_KEEP, FitData  # noqa: E402
 
-SATURATION_TORR = 124.0
 # Diverging: red (negative) <- neutral grey -> blue (positive); reference dataviz palette.
 DIVERGING = LinearSegmentedColormap.from_list("rdgybu", ["#ec4647", "#efefef", "#257de0"])
 INK = "#333333"
@@ -30,24 +30,21 @@ WEAK_CORR = 0.3                 # ... as is one with no partner above this |r|
 def _saturation_pct(fit: FitData) -> float:
     if "obs__fridge_100_torr" not in fit.raw:
         return float("nan")
-    return float((fit.raw["obs__fridge_100_torr"] >= SATURATION_TORR).mean() * 100)
+    return float((fit.raw["obs__fridge_100_torr"] >= SAT).mean() * 100)
 
 
 def _saturation_text(fit: FitData) -> str | None:
     sat = _saturation_pct(fit)
     if not sat > SATURATION_NOTE_PCT:
         return None
-    hi = fit.raw.loc[fit.raw.get("obs__fridge_100_torr", pd.Series(dtype=float)) >= SATURATION_TORR]
+    hi = fit.raw.loc[fit.raw.get("obs__fridge_100_torr", pd.Series(dtype=float)) >= SAT]
     rng = ""
     if "obs__fridge_1000_torr" in hi and len(hi):
         q = hi["obs__fridge_1000_torr"].quantile([0.0, 0.5, 1.0]).round(0)
         rng = f" (Fridge/1000 reads {q.iloc[0]:.0f}-{q.iloc[2]:.0f} Torr there, median {q.iloc[1]:.0f})"
-    both = "obs__fridge_1000_torr" in MUST_KEEP
     tail = ("Both gauges are must-keeps (Jay, 2026-12-13): together they cover the full range of fridge "
-            "pressure and so of bath temperature." if both else
-            "With Fridge/1000 dropped as redundant, the agent cannot see fridge pressure above ~125 Torr. "
-            "**Decision for Jay**: keep Fridge/1000 as well, or accept the blind range.")
-    return f"Fridge/100 is saturated at ~125 Torr in {sat:.1f} % of fit minutes{rng}. {tail}"
+            "pressure and so of bath temperature.")
+    return f"Fridge/100 is saturated at {SAT:g} Torr in {sat:.1f} % of fit minutes{rng}. {tail}"
 
 
 def low_information(fit: FitData, table: pd.DataFrame) -> pd.DataFrame:
@@ -84,10 +81,10 @@ def _scree(pca: PCAResult, path: Path) -> None:
 def _dendrogram(Z: np.ndarray, labels: list[str], threshold: float, path: Path) -> None:
     fig, ax = plt.subplots(figsize=(8, max(4.0, 0.28 * len(labels))))
     if len(Z):
-        dendrogram(Z, labels=[c.split("__", 1)[1] for c in labels], orientation="right", ax=ax,
+        dendrogram(Z, labels=[short_name(c) for c in labels], orientation="right", ax=ax,
                    color_threshold=1 - threshold, above_threshold_color="#999999")
         ax.axvline(1 - threshold, color="#E45756", ls="--", lw=1)
-        musts = {c.split("__", 1)[1] for c in MUST_KEEP}
+        musts = {short_name(c) for c in MUST_KEEP}
         for t in ax.get_yticklabels():
             if t.get_text() in musts:
                 t.set_fontweight("bold")
@@ -97,15 +94,11 @@ def _dendrogram(Z: np.ndarray, labels: list[str], threshold: float, path: Path) 
     plt.close(fig)
 
 
-def _label(c: str) -> str:
-    return c.split("__", 1)[1]
-
-
 def _heat(ax, M: pd.DataFrame, annotate_min: float | None):
     im = ax.imshow(M.to_numpy(), cmap=DIVERGING, vmin=-1, vmax=1, aspect="auto", interpolation="nearest")
-    ax.set_xticks(range(M.shape[1]), [_label(c) if "__" in c else c for c in M.columns], rotation=90, fontsize=8)
-    ax.set_yticks(range(M.shape[0]), [_label(c) for c in M.index], fontsize=8)
-    musts = {_label(c) for c in MUST_KEEP}
+    ax.set_xticks(range(M.shape[1]), [short_name(c) for c in M.columns], rotation=90, fontsize=8)
+    ax.set_yticks(range(M.shape[0]), [short_name(c) for c in M.index], fontsize=8)
+    musts = {short_name(c) for c in MUST_KEEP}
     for t in [*ax.get_yticklabels(), *ax.get_xticklabels()]:
         if t.get_text() in musts:
             t.set_fontweight("bold")
@@ -178,7 +171,7 @@ def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFr
         f"{fit.n_rows_dropped_nan}; used: {len(fit.X)}.",
         f"- Channels fitted: {fit.X.shape[1]}. Constant on fit rows: {', '.join(fit.constant) or 'none'}.",
         f"- log10 before standardizing: {', '.join(fit.logged) or 'none'}.",
-        f"- Fridge/100 at or above 124 Torr: {sat:.1f} % of fit minutes (it saturates at ~125 Torr)."
+        f"- Fridge/100 saturated (at or above {SAT:g} Torr): {sat:.1f} % of fit minutes."
         if sat == sat else "- Fridge/100 is not among the fitted channels (missing or constant).",
         *([f"- {sat_txt}"] if sat_txt else []),
         "",
@@ -189,19 +182,19 @@ def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFr
         "",
         "## Named redundancy checks",
         "",
-        _md(chk),
+        md_table(chk),
         f"## Clusters with more than one channel (cut at |r| >= {threshold})",
         "",
-        _md(multi[["cluster_id", "channel", "kept", "reason"]].sort_values(["cluster_id", "channel"]).reset_index(drop=True)) if len(multi) else "None.\n",
+        md_table(multi[["cluster_id", "channel", "kept", "reason"]].sort_values(["cluster_id", "channel"]).reset_index(drop=True)) if len(multi) else "None.\n",
         f"## Kept ({len(kept)})",
         "",
-        _md(kept[["channel", "cluster_id", "reason"]].reset_index(drop=True)),
+        md_table(kept[["channel", "cluster_id", "reason"]].reset_index(drop=True)),
         "## Low-information channels (to review)",
         "",
         f"Kept singletons that read one value in more than {MODE_FRACTION:.0%} of fit minutes or have no partner "
         f"above |r| = {WEAK_CORR}: possibly stuck or dead gauges. Exclude them in `priority.csv` if so.",
         "",
-        _md(low) if len(low) else "None.\n",
+        md_table(low) if len(low) else "None.\n",
         "## Review",
         "",
         "- `fridge_twin/obs_select/priority.csv` (rank within a cluster, and `exclude_reason`) is an initial "

@@ -28,7 +28,7 @@ import pandas as pd  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
 from .. import sources as S  # noqa: E402
-from .detect import runs  # noqa: E402
+from ..util import runs  # noqa: E402
 
 TZ = S.CENTRAL
 INK, INK2, INK3 = "#191919", "#666666", "#9c9c9c"
@@ -62,7 +62,7 @@ def events(lab) -> pd.DataFrame:
                          load=r.load, logbook_ids=r.logbook_ids,
                          summary=f"{r.type.replace('_', '-')} {r.mode}, nose {r.nose_start_pct:.0f}->"
                                  f"{r.nose_end_pct:.0f}%, run/bypass {r.max_run_turns}/{r.max_bypass_turns} turns, "
-                                 f"target {r.reached_target}{', OVERSHOOT' if r.overshoot else ''}{lhe}, "
+                                 f"target {r.reached_target}{', OVERFILL' if r.overfill else ''}{lhe}, "
                                  f"{r.confidence}"))
     nf = lab.non_fills[lab.non_fills.kind.isin(REVIEW_KINDS)]
     for r in nf.itertuples():
@@ -120,7 +120,8 @@ def _mention_times(lab) -> pd.DataFrame:
 
 
 def plot_window(lab, t0: pd.Timestamp, t1: pd.Timestamp, title: str, path: Path,
-                focus: tuple | None = None, caption: list[str] | None = None, wet_ohm: float = 1400.0):
+                focus: tuple | None = None, caption: list[str] | None = None, wet_ohm: float | None = None):
+    wet_ohm = lab.params["detect"].wet_ohm if wet_ohm is None else wet_ohm
     fr = lab.frame.loc[t0:t1]
     bands = [b for b in _bands(lab) if b[1] >= t0 and b[0] <= t1]
     ment = _mention_times(lab)
@@ -281,15 +282,15 @@ def write_plots(lab, out: Path, days: bool = True, only: list[str] | None = None
         plot_window(lab, t0, t1, textwrap.shorten(title, 190), pdir / "events" / f"{r.id}.png",
                     focus=(r.start, r.end, r.id), caption=_caption(lab, t0, t1, {r.id}))
     if not only:  # a partial run leaves index.md and review.csv as they were
-        _write_index(pdir, ev, day_files)
+        _write_index(pdir, ev, day_files, lab.params["detect"].wet_ohm)
         _write_review(pdir, ev)
     return pdir
 
 
-def _write_index(pdir: Path, ev: pd.DataFrame, day_files) -> None:
+def _write_index(pdir: Path, ev: pd.DataFrame, day_files, wet_ohm: float) -> None:
     lines = ["# Review plots for the labelled periods", "",
              "Each plot stacks: labels and logbook mentions, run/bypass valve turns, nose level, fridge "
-             "resistors (wet line 1400 Ω), magnet LHe (green band: magnet fill), separator flow. Grey "
+             f"resistors (wet line {wet_ohm:.0f} Ω), magnet LHe (green band: magnet fill), separator flow. Grey "
              "background is production mode (boosters on); the hatched row at the top marks windows excluded "
              "from episodes, with the reason. "
              "Close-ups print the logbook lines in or matched to the window under the plot.", "",

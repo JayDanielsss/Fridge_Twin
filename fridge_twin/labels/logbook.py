@@ -4,7 +4,8 @@ A **mention** is one line of an entry where a fill word (fill, filled, filling, 
 fridge word near it (fridge, nose, Heat-Ex, run/bypass valve, fill procedure) and is not about the
 magnet, purifier, shield, LN2 or a dewar, not "fill out [a form]", and not negated ("not filled").
 
-Lines about plans ("need a fridge fill", "will fill", "until they start filling") are skipped.
+Lines about plans ("need a fridge fill", "will fill", "until they start filling", "fill if the level drops")
+are skipped; "if" marks a plan only when the fill word is not past tense ("filled ...; not sure if ..." is kept).
 
 Clock times on the line are read relative to a **reference time**: the comment's own timestamp
 (ECL "Comment by ... 06/08/2024 06:07:02:") or else the entry's. A one-digit hour (or 10-12) without
@@ -34,16 +35,19 @@ import re
 import numpy as np
 import pandas as pd
 
-CENTRAL = "America/Chicago"
+from ..util import CENTRAL
 FILL_RE = re.compile(r"\b(?:re)?fill(?:ed|ing|s)?\b|\btop(?:ped)?[- ]?ups?\b", re.I)
 FRIDGE_RE = re.compile(r"fridge|\bnose\b|heat[- ]?ex|run valve|bypass valve|fill(?:ing)? procedure|\bhx\b", re.I)
 OTHER_RE = re.compile(r"magnet|purifier|shield|\bln2\b|dewar|liq ?[ab]\b|\blisa\b|liquefier|liquifier|"
-                      r"\bqt\b|commercial|shield|helium tank|out\b|\bin\b(?= (?:the|this) form)", re.I)
+                      r"\bqt\b|commercial|helium tank|\bout\b|\bin\b(?= (?:the|this) form)", re.I)
 NEG_RE = re.compile(r"\b(?:not|n't|never|no)\b[^.]{0,15}$", re.I)
 PLAN_RE = re.compile(r"\bneed(?:s|ed)?\b|\bplan|\bwill\b|\bshould\b|\bexpect|\bestimat|until they|"
-                     r"from now|\bgoing to\b|\bif\b", re.I)
+                     r"from now|\bgoing to\b", re.I)
+IF_RE = re.compile(r"\bif\b", re.I)   # a plan only when the fill word is not past tense ("fill if ...")
 ECL_LEAD_MIN, ELOG_LEAD_MIN = 60, 12 * 60
-MONTH_RE = re.compile(r"\b(june?|july?)\.?\s+(\d{1,2})\b", re.I)
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+MONTH_RE = re.compile(r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+                      r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})\b", re.I)
 COMMENT_RE = re.compile(r"Comment by [^()]{1,60}\([^)]{1,30}\)\s+(\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}):")
 TIME_RE = re.compile(r"(?<![\d/.:])(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]\.?\s?m\b\.?)?(?![\d/])", re.I)
 
@@ -102,6 +106,15 @@ def _resolve(hh: str, mi: str, ampm: str | None, ref: pd.Timestamp, lead_min: in
     return min(ok, key=lambda c: abs(c - ref)) if ok else None
 
 
+def _month_day(md: re.Match, year: int) -> pd.Timestamp | None:
+    """23:59 on the day a "June 15" match names, or None if that day does not exist ("July 45")."""
+    month = MONTHS.index(md.group(1)[:3].lower()) + 1
+    try:
+        return pd.Timestamp(year=year, month=month, day=int(md.group(2)), hour=23, minute=59, tz=CENTRAL)
+    except ValueError:
+        return None
+
+
 def _is_mention(line: str) -> bool:
     for m in FILL_RE.finditer(line):
         i, j = m.start(), m.end()
@@ -111,6 +124,9 @@ def _is_mention(line: str) -> bool:
         if re.match(r"\s*(?:out|in)\b", after, re.I) or OTHER_RE.search(after):
             continue
         if NEG_RE.search(line[max(0, i - 25):i]) or PLAN_RE.search(line):
+            continue
+        past = re.search(r"ed$|^topped", m.group(), re.I)
+        if IF_RE.search(line) and not past:
             continue
         return True
     return False
@@ -136,12 +152,10 @@ def extract_mentions(entries: pd.DataFrame) -> pd.DataFrame:
                 rest = DATE_TIME_RE.sub(" ", line)
                 line_ref, line_lead = ref, lead_min
                 md = MONTH_RE.search(rest)
-                if md:   # "June 15, 19:50": the times on this line are on that day
-                    month = 6 if md.group(1).lower().startswith("jun") else 7
-                    line_ref = pd.Timestamp(year=ref.year, month=month, day=int(md.group(2)), hour=23,
-                                            minute=59, tz=CENTRAL)
-                    line_lead = 0
-                times += [t for t in (_resolve(h, mi, ap, line_ref, line_lead, 24 if md else 20.0)
+                day_ref = _month_day(md, ref.year) if md else None
+                if day_ref is not None:   # "June 15, 19:50": the times on this line are on that day
+                    line_ref, line_lead = day_ref, 0
+                times += [t for t in (_resolve(h, mi, ap, line_ref, line_lead, 24 if day_ref is not None else 20.0)
                                       for h, mi, ap in TIME_RE.findall(rest)) if t is not None]
                 rows.append(dict(entry=f"{e.log} #{e.id}", log=e.log, id=e.id, entry_time=e.date,
                                  ref_time=ref, stated_start=min(times) if times else pd.NaT,

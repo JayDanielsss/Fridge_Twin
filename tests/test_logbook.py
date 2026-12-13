@@ -90,3 +90,30 @@ def test_planning_lines_are_not_mentions():
 def test_month_name_dates_set_the_day():
     e = entries((1198, "ELOG", "2024-06-16 14:05", "June 15, 19:50: filled fridge and put it in hold mode"))
     assert extract_mentions(e).iloc[0].stated_start == T("2024-06-15 19:50")
+
+
+def test_out_only_counts_as_a_whole_word():
+    # "about", "without", "throughout" end in "out" but are not "fill out [a form]"
+    e = entries((1, "ECL", "2024-06-10 02:00", "Fridge filled at 01:30, took about 15 min"),
+                (2, "ECL", "2024-06-10 02:00", "Filled the fridge without any problem at 01:40"),
+                (3, "ECL", "2024-06-10 02:00", "Fridge filled at 01:50, nose level stable throughout"))
+    assert list(extract_mentions(e).id) == [1, 2, 3]
+
+
+def test_a_reported_fill_with_if_in_the_line_is_kept_but_a_conditional_one_is_not():
+    e = entries((1, "ECL", "2024-06-10 02:00", "Fridge filled to Heat-Ex Bottom at 01:30; not sure if the probe is right"),
+                (2, "ECL", "2024-06-10 02:00", "Fill the fridge if the nose drops below 40%"))
+    assert list(extract_mentions(e).id) == [1]
+
+
+def test_month_names_work_for_every_month():
+    e = entries((1, "ELOG", "2024-08-03 14:05", "Aug 2, 19:50: filled fridge and put it in hold mode"),
+                (2, "ELOG", "2024-05-02 10:00", "May 1 17:15 fridge filled to Heat-Ex Bottom"),
+                (3, "ELOG", "2024-12-02 10:00", "December 1, 13:15 fridge filled"))
+    assert list(extract_mentions(e).stated_start) == [T("2024-08-02 19:50"), T("2024-05-01 17:15"),
+                                                      T("2024-12-01 13:15")]
+
+
+def test_an_impossible_day_is_not_a_date():
+    e = entries((1, "ELOG", "2024-07-02 10:00", "July 45 07:15 fridge filled"))
+    assert extract_mentions(e).iloc[0].stated_start == T("2024-07-02 07:15")

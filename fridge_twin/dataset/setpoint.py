@@ -9,8 +9,8 @@
    Consecutive segments of the same mode whose levels are within that tolerance are merged (a fill or a
    short gap does not start a new plateau).
 3. A segment's set point is the median pressure of the minutes near its level (a pump-down or fill at
-   its edge does not pull it), rounded (10 Torr above 100, 0.5 Torr above 10, else
-   0.1 Torr); the temperature setpoint is its ITS-90 He-4 temperature. PID segments are `high` confidence when they last
+   its edge does not pull it), rounded by `round_steps` (default 10 Torr above 100, 0.5 Torr above 10, else
+   0.1 Torr; tuned in commit 81fdde2 from the spec's starting 5 Torr above 50 / 0.1 Torr below); the temperature setpoint is its ITS-90 He-4 temperature. PID segments are `high` confidence when they last
    `high_min_h` and their residual spread (1.4826 x MAD, robust to the regime edges) is within
    `high_rel_std` of the set point, else `medium`; manual plateaus are `low` (what the operator settled
    on, no set point logged). Ramps (spread above `ramp_rel_spread` x level, or a straight-line trend with
@@ -20,7 +20,11 @@
    pressure set point only while both that segment and the minute are under PID. A load with no usable
    segment gets NaN with confidence `none`. `mark_dry` then sets `dry` where the nose is dry.
 
-Fridge pressure is the 100 Torr gauge below 100 Torr (better resolution), else the 1000 Torr gauge.
+Fridge pressure is the 100 Torr gauge below `FRIDGE_100_SWITCH_TORR` (better resolution), else the 1000 Torr gauge.
+
+**Not causal.** Whole-segment medians, centred rolling windows and the backward fill of the first segment mean
+the value at minute t depends on pressure after t. `ctx__temp_setpoint_k`, its confidence and
+`act__gvb_p_setpoint_torr` are labels for analysis, not observations or replayed context for a twin or a policy.
 """
 
 from __future__ import annotations
@@ -30,7 +34,9 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 
+from .adapter import FRIDGE_100_SWITCH_TORR
 from .vapour import its90_t
+from ..util import equal_runs as _runs
 
 
 @dataclass
@@ -41,29 +47,23 @@ class SetpointParams:
     level_window_min: int = 60
     shift_rel: float = 0.05
     shift_abs_torr: float = 3.0
+    shift_abs_above_torr: float = 50.0    # the absolute floor `shift_abs_torr` applies above this level ...
+    shift_abs_low_torr: float = 0.05      # ... and this one below it
     min_segment_min: int = 30
     high_min_h: float = 2.0
     high_rel_std: float = 0.10
     ramp_rel_spread: float = 0.5
     ramp_r2: float = 0.5
     ramp_rel_per_h: float = 0.25
+    round_steps: tuple = ((100.0, 10.0), (10.0, 0.5), (0.0, 0.1))   # (above Torr, step), first match
 
     def as_dict(self) -> dict:
         return asdict(self)
 
 
 def fridge_pressure(p1000: pd.Series, p100: pd.Series) -> pd.Series:
-    return p100.where(p100 < 100, p1000)
-
-
-def _runs(values: np.ndarray) -> list[tuple[int, int, object]]:
-    """(start, stop, value) for runs of equal values; stop exclusive."""
-    out, s = [], 0
-    for i in range(1, len(values) + 1):
-        if i == len(values) or values[i] != values[s]:
-            out.append((s, i, values[s]))
-            s = i
-    return out
+    """Fridge/100 below `FRIDGE_100_SWITCH_TORR`, else Fridge/1000."""
+    return p100.where(p100 < FRIDGE_100_SWITCH_TORR, p1000)
 
 
 def gvb_mode(gvb: pd.Series, p: SetpointParams) -> np.ndarray:
@@ -79,17 +79,19 @@ def gvb_mode(gvb: pd.Series, p: SetpointParams) -> np.ndarray:
     return mode
 
 
-def _round_sp(x: float) -> float:
-    if x > 100:
-        return float(round(x / 10) * 10)
-    if x > 10:
-        return round(x * 2) / 2
-    return round(float(x), 1)
+def round_setpoint(x: float, p: SetpointParams) -> float:
+    """Round a plateau level to the first `round_steps` step whose threshold it is above."""
+    for above, step in p.round_steps:
+        if x > above:
+            break
+    else:
+        above, step = p.round_steps[-1]
+    return round(round(float(x) / step) * step, 6)
 
 
 def _tol(ref: float, p: SetpointParams) -> float:
-    """How far the level must move to count as a new plateau (the absolute floor applies above 50 Torr)."""
-    return max(p.shift_rel * abs(ref), p.shift_abs_torr if ref > 50 else 0.05)
+    """How far the level must move to count as a new plateau (the absolute floor depends on the level)."""
+    return max(p.shift_rel * abs(ref), p.shift_abs_torr if ref > p.shift_abs_above_torr else p.shift_abs_low_torr)
 
 
 def _split(pv: np.ndarray, p: SetpointParams) -> list[tuple[int, int]]:
@@ -174,7 +176,7 @@ def infer(p1000: pd.Series, p100: pd.Series, gvb: pd.Series, suspended: pd.Serie
     for m, sel, level in pieces:
         v = pv_all[sel]
         near = np.abs(v - level) <= max(3 * _robust_spread(v - level), _tol(level, params))
-        sp = _round_sp(float(np.median(v[near])))   # set point from the minutes near the level only
+        sp = round_setpoint(float(np.median(v[near])), params)   # set point from the minutes near the level only
         t = float(its90_t(sp))
         spread = _robust_spread(v - sp)
         if _is_transition(pv_all[sel], sp, spread, params):
@@ -204,7 +206,7 @@ def infer(p1000: pd.Series, p100: pd.Series, gvb: pd.Series, suspended: pd.Serie
     per["ctx__temp_setpoint_k"] = pick("temp_setpoint_k").astype(float)
     per["ctx__temp_setpoint_conf"] = np.where(own, pick("confidence"), np.where(has, "carried", "none"))
     per["ctx__temp_setpoint_suspended"] = sus
-    per["obs__fridge_t_k"] = its90_t(pr.to_numpy(float))
+    per["der__fridge_t_k"] = its90_t(pr.to_numpy(float))
     segments = seg_df
     segments.insert(0, "segment_id", [f"S{i + 1:03d}" for i in range(len(segments))])
     return per, segments

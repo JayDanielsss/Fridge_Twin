@@ -19,15 +19,18 @@ Rules (thresholds in `Params`):
    when the GV bypass opens, so a rise alone is not liquid). Otherwise it is a **blip** (<= `blip_max_minutes`) or a **stall**.
 5. A fill starting from a dry nose (<= `dry_nose_pct`) is a **cold fill**, otherwise a **top-up**.
    Target reached: Heat-Ex Top / Heat-Ex Bottom crossing `wet_ohm` by `settle_min` after the close.
-   A top-up reaching Heat-Ex Top is an **overshoot**; a cold fill reaching it is by design.
+   A top-up reaching Heat-Ex Top is an **overfill** (liquid past Heat-Ex Bottom is only seen when it reaches
+   Heat-Ex Top, the next sensor up); a cold fill reaching it is by design.
 6. **Production kick** (excluded from fills for now): in production, with the nose full and the valve
    already open on the continuous feed, the run valve is kicked up for <= `kick_max_minutes` (bypass
    below `kick_max_bypass_turns`), usually right after Heat-Ex Bottom goes dry. It is a non-fill even
    though Heat-Ex Bottom comes back wet (e.g. Jun 13 2024 16:50 and 17:25).
 
 The nose probe sometimes reads 100% while the resistors say the fridge is dry (e.g. Jul 6-7 2024):
-readings >= 99% with Ann-Plate Top below `nose_fault_ap_ohm` (dry-fridge reading ~1030 ohm; a full
-nose in hold reads >= ~1130 ohm) are treated as invalid.
+readings >= `full_nose_pct` with Ann-Plate Top below `nose_fault_ap_ohm` are treated as invalid.
+Source of the threshold, train split only (ADR-0005): with the nose dry, Ann-Plate Top reads 1017-1050 ohm
+(L06 Jun 5-6 pumped empty, median 1019; L07 Jun 14-15 boil-off, median 1048); with the nose reading full it
+never reads below 1109 ohm in L06+L07. 1080 ohm sits between the two.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-MIN = pd.Timedelta(minutes=1)
+from ..util import MIN, runs  # noqa: F401  (runs re-exported for callers of detect)
 
 
 @dataclass(frozen=True)
@@ -57,11 +60,17 @@ class Params:
     dry_nose_pct: float = 5.0
     wet_ohm: float = 1400.0
     settle_min: int = 10
-    nose_fault_ap_ohm: float = 1080.0
+    nose_fault_ap_ohm: float = 1080.0     # between dry (<= 1050) and full (>= 1109) in L06+L07; see module doc
     dry_search_h: float = 6.0
-    refill_search_h: float = 12.0
+    next_fill_search_h: float = 12.0
     kick_max_minutes: int = 3
     kick_max_bypass_turns: float = 0.5
+    kick_feed_lookback_min: int = 10      # the feed must be open from this many minutes before a kick ...
+    kick_feed_skip_min: int = 2           # ... up to this many (the median over that window)
+    short_fill_min: int = 5               # flags short_fill below this duration ...
+    long_fill_min: int = 120              # ... and long_fill above this one
+    boiloff_dry_pct: float = 1.0          # the nose counts as dry (for a boil-off's dry spell) at or below this
+    boiloff_dry_merge_min: int = 10       # dry spells this close are one
 
 
 @dataclass
@@ -73,25 +82,14 @@ class Detection:
 
 
 FILL_COLUMNS = ["start", "end", "type", "mode", "duration_min", "nose_start_pct", "nose_end_pct",
-                "max_run_turns", "max_bypass_turns", "reached_target", "overshoot", "flags"]
+                "max_run_turns", "max_bypass_turns", "reached_target", "overfill", "flags"]
 NON_FILL_COLUMNS = ["start", "end", "kind", "mode", "duration_min", "max_run_turns",
                     "max_bypass_turns", "nose_start_pct", "nose_end_pct", "reason"]
-BOILOFF_COLUMNS = ["start", "end", "duration_h", "nose_dry_start", "nose_dry_end", "refilled_at",
+BOILOFF_COLUMNS = ["start", "end", "duration_h", "nose_dry_start", "nose_dry_end", "next_fill_at",
                    "min_sep_slm", "max_run_turns", "max_bypass_turns", "flags"]
 
 
 # --------------------------------------------------------------------------- run helpers
-
-def runs(mask: pd.Series) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
-    """(first, last) timestamps of each run of True."""
-    m = mask.fillna(False).astype(bool).to_numpy()
-    if not m.any():
-        return []
-    d = np.diff(np.r_[0, m.astype(int), 0])
-    starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1
-    idx = mask.index
-    return [(idx[a], idx[b]) for a, b in zip(starts, ends)]
-
 
 def bridge(intervals, gap_min: int):
     """Merge intervals whose gap is at most `gap_min` minutes."""
@@ -126,7 +124,7 @@ def _first(s: pd.Series, default=np.nan):
 
 def valid_nose(f: pd.DataFrame, p: Params) -> pd.Series:
     nose = f["nose"].clip(lower=0.0, upper=100.0)
-    fault = (f["nose"] >= 99.0) & (f["ap_top"] < p.nose_fault_ap_ohm)
+    fault = (f["nose"] >= p.full_nose_pct) & (f["ap_top"] < p.nose_fault_ap_ohm)
     return nose.mask(fault)
 
 
@@ -160,7 +158,7 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
         nose_rise, hxbot_rise = row.pop("nose_rise"), row.pop("hxbot_rise")
         dur, top = row["duration_min"], max(row["max_run_turns"], row["max_bypass_turns"])
         full = pd.notna(row["nose_start_pct"]) and row["nose_start_pct"] >= p.full_nose_pct
-        on_feed = float(valve.loc[a - 10 * MIN:a - 2 * MIN].median()) > p.open_turns
+        on_feed = float(valve.loc[a - p.kick_feed_lookback_min * MIN:a - p.kick_feed_skip_min * MIN].median()) > p.open_turns
         if (row["mode"] == "production" and full and on_feed and dur <= p.kick_max_minutes
                 and row["max_bypass_turns"] < p.kick_max_bypass_turns):
             kind, reason = "production_kick", (
@@ -193,7 +191,12 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
         mode.loc[a:b] = "non_fill"
         non_fills.append({k: row[k] for k in NON_FILL_COLUMNS if k in row} | dict(kind=kind, reason=reason))
 
+    # bridge short gaps in the feed, but never across a candidate opening (a kick, blip or fill inside the
+    # feed keeps its own interval, so no minute is in two events)
+    feed_bridged = pd.Series(False, index=f.index)
     for a, b in bridge(runs(feed), p.merge_gap_min):
+        feed_bridged.loc[a:b] = True
+    for a, b in runs(feed_bridged & ~candidate):
         x = _span(f, a, b)
         non_fills.append(dict(start=a, end=b, kind="production_feed", mode="production",
                               duration_min=int((b - a) / MIN) + 1,
@@ -226,28 +229,28 @@ def _describe(f: pd.DataFrame, nose: pd.Series, a, b, p: Params) -> dict:
     hb_wet = after["hx_bot"].max() >= p.wet_ohm
     if ht_wet and ht0 >= p.wet_ohm:
         flags.append("heatex_top_wet_before_fill")
-    if (n0 if pd.notna(n0) else 0) >= 99:
+    if (n0 if pd.notna(n0) else 0) >= p.full_nose_pct:
         flags.append("nose_at_100_before_fill")
     dry_start = (pd.isna(n0) and f["ap_top"].loc[a - 3 * MIN:a].median() < p.nose_fault_ap_ohm) or \
                 (pd.notna(n0) and n0 <= p.dry_nose_pct)
     ftype = "cold_fill" if dry_start else "top_up"
     target = ("heatex_top" if ht_wet else "heatex_bottom" if hb_wet else
-              "nose_100" if (pd.notna(n1) and n1 >= 99) else "none")
+              "nose_100" if (pd.notna(n1) and n1 >= p.full_nose_pct) else "none")
     in_prod = f["pump"].loc[a:b].eq("boosters").mean() > 0.5
     if in_prod:
         flags.append("production_mode")
-    if dur < 5:
+    if dur < p.short_fill_min:
         flags.append("short_fill")
-    if dur > 120:
+    if dur > p.long_fill_min:
         flags.append("long_fill")
-    if max(x.rv.max(), x.bv.max()) < 1.0:
+    if max(x.rv.max(), x.bv.max()) < p.feed_max_turns:
         flags.append("slow_feed_below_1_turn")
     return dict(start=a, end=b, type=ftype, mode="production" if in_prod else "hold",
                 duration_min=dur,
                 nose_start_pct=round(float(n0), 1) if pd.notna(n0) else np.nan,
                 nose_end_pct=round(float(n1), 1) if pd.notna(n1) else np.nan,
                 max_run_turns=_turns(x.rv), max_bypass_turns=_turns(x.bv),
-                reached_target=target, overshoot=bool(ftype == "top_up" and target == "heatex_top"),
+                reached_target=target, overfill=bool(ftype == "top_up" and target == "heatex_top"),
                 flags=";".join(flags),
                 nose_rise=(n1 if pd.notna(n1) else 0) - (n0 if pd.notna(n0) else 0),
                 hxbot_rise=(hb_max - hb0) if pd.notna(hb0) and pd.notna(hb_max) and hb_max >= p.wet_ohm
@@ -255,22 +258,22 @@ def _describe(f: pd.DataFrame, nose: pd.Series, a, b, p: Params) -> dict:
 
 
 def _boiloff_table(f, nose, bo_ivs, fills: pd.DataFrame, p: Params) -> pd.DataFrame:
-    dry = (nose.isna() & (f["ap_top"] < p.nose_fault_ap_ohm)) | (nose <= 1.0)
-    dry_runs = bridge(runs(dry), 10)
+    dry = (nose.isna() & (f["ap_top"] < p.nose_fault_ap_ohm)) | (nose <= p.boiloff_dry_pct)
+    dry_runs = bridge(runs(dry), p.boiloff_dry_merge_min)
     rows = []
     for a, b in bo_ivs:
         x = _span(f, a, b)
         lo = a - pd.Timedelta(hours=p.dry_search_h)
         near = [(s, e) for s, e in dry_runs if s <= b and e >= lo]   # dry spells overlapping [lo, b]
-        refill = fills[(fills.start >= a) & (fills.start <= b + pd.Timedelta(hours=p.refill_search_h))]
+        next_fill = fills[(fills.start >= a) & (fills.start <= b + pd.Timedelta(hours=p.next_fill_search_h))]
         flags = []
         if not near:
             flags.append("nose_never_dry")
-            refill = refill.iloc[:0]
+            next_fill = next_fill.iloc[:0]
         rows.append(dict(start=a, end=b, duration_h=round(((b - a) / MIN + 1) / 60, 2),
                          nose_dry_start=near[0][0] if near else pd.NaT,
                          nose_dry_end=(near[-1][1] + MIN) if near else pd.NaT,
-                         refilled_at=refill.start.iloc[0] if len(refill) else pd.NaT,
+                         next_fill_at=next_fill.start.iloc[0] if len(next_fill) else pd.NaT,
                          min_sep_slm=round(float(x.sep_flow.min()), 1),
                          max_run_turns=_turns(x.rv), max_bypass_turns=_turns(x.bv),
                          flags=";".join(flags)))

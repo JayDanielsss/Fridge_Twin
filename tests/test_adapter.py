@@ -18,6 +18,20 @@ def test_columns_unique_and_prefixed():
         assert c.group in GROUPS and c.column.startswith(c.group + "__"), c
 
 
+UNIT_SUFFIX = {"_turns": "turn", "_torr": "Torr", "_psi": "psi", "_ohm": "ohm", "_slm": "slm", "_pct": "%",
+               "_k": "K", "_l": "L"}
+
+
+def test_column_suffix_matches_the_unit_and_source_names_a_channel():
+    """A column named ..._torr must be in Torr, etc.; every raw source is 'device/record:Channel'."""
+    for c in RAW_CHANNELS:
+        suffix = next((s for s in UNIT_SUFFIX if c.column.endswith(s)), None)
+        if suffix:
+            assert c.unit == UNIT_SUFFIX[suffix], c
+        assert c.description, c
+        assert "/" in c.source and (":" in c.source or c.source.startswith("pol/")), c
+
+
 def test_core_channels_are_in_the_catalogue():
     cols = {c.column for c in RAW_CHANNELS}
     assert {"act__rv_pos_turns", "act__bv_pos_turns", "act__gvb_pos_turns", "obs__nose_lhe_pct",

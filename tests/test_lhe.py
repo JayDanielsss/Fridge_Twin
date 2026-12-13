@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from fridge_twin.labels.lhe import operator_draw
+from fridge_twin.labels.lhe import LheParams, operator_draw
 from tests.synthetic import add_top_up, hold_frame
 
 
@@ -35,3 +35,16 @@ def test_magnet_fill_before_the_fridge_fill_is_kept_out_of_the_fit():
     est = operator_draw(f["mag_l"], T("2024-06-17 03:00"), T("2024-06-17 03:17"), magnet_fills=mf)
     assert est.litres == pytest.approx(6.0, abs=0.5)
     assert "magnet_fill_in_fit_window" in est.method
+
+
+def test_a_one_sided_estimate_needs_anchor_points_on_both_sides():
+    """trend_pre_only and trend_post_only use the same anchor rule (`anchor_points`)."""
+    import numpy as np
+    idx = pd.date_range(pd.Timestamp("2024-06-17 00:00", tz="America/Chicago"), periods=300, freq="1min")
+    level = pd.Series(np.linspace(70, 65, 300), idx)
+    start, end = idx[120], idx[130]
+    level.loc[end + pd.Timedelta(minutes=1):] = np.nan               # post side: 2 points only
+    level.loc[idx[151]:idx[152]] = 60.0
+    p = LheParams(max_reach_min=60)
+    assert operator_draw(level, start, end, p=p).method == "no_post_level"
+    assert operator_draw(level, start, end, p=LheParams(max_reach_min=60, anchor_points=2)).method == "trend_pre_only"

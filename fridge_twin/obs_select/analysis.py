@@ -1,4 +1,5 @@
-"""Spearman correlation clusters and a descriptive PCA. PCA never returns scores: PCs are not features."""
+"""Correlation clusters on max(|Pearson|, |Spearman|) and a descriptive PCA. PCA never returns scores: PCs are
+not features. (The design spec's 1 - |Spearman| was widened in #3; see `abs_corr` and ADR-0003.)"""
 
 from __future__ import annotations
 

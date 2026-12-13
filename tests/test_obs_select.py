@@ -36,7 +36,7 @@ def _frame(n: int = 240) -> pd.DataFrame:
     f["obs__ivc_torr"] = 1e-6
     f["obs__insert_1_ohm"] = np.nan
     f["obs__insert_5_ohm"] = np.nan
-    f["obs__fridge_t_k"] = 1.5 + t
+    f["der__fridge_t_k"] = 1.5 + t
     for v in ("rv", "bv"):
         f[f"act__{v}_pos_turns"] = RNG.uniform(0, 3, n)
         f[f"act__{v}_cmd_turns"] = f[f"act__{v}_pos_turns"] + RNG.normal(0, 0.01, n)
@@ -113,7 +113,7 @@ def test_no_fit_rows_raises():
 def test_inserts_not_candidates():
     c = D.candidates(_frame())
     assert not set(c) & set(D.INSERT_CHANNELS)
-    assert {"act__rv_pos_turns", "act__rv_cmd_turns", "act__gvb_pos_turns", "obs__fridge_t_k"} <= set(c)
+    assert {"act__rv_pos_turns", "act__rv_cmd_turns", "act__gvb_pos_turns", "der__fridge_t_k"} <= set(c)
     assert not any(x.startswith("ctx__") for x in c)
 
 
@@ -232,8 +232,8 @@ def test_exclude_reason_drops_singleton():
 
 def test_never_keep_channels_dropped():
     a = RNG.normal(size=300)
-    t, _ = _run({"obs__fridge_t_k": a, "act__rv_cmd_turns": RNG.normal(size=300)})
-    assert not _row(t, "obs__fridge_t_k").kept and "not a DAQ channel" in _row(t, "obs__fridge_t_k").reason
+    t, _ = _run({"der__fridge_t_k": a, "act__rv_cmd_turns": RNG.normal(size=300)})
+    assert not _row(t, "der__fridge_t_k").kept and "not a DAQ channel" in _row(t, "der__fridge_t_k").reason
     assert not _row(t, "act__rv_cmd_turns").kept
 
 
@@ -247,7 +247,7 @@ def test_inserts_and_constants_reported_dropped():
 
 
 def test_redundancy_checks_cover_named_pairs():
-    names = ["obs__fridge_1000_torr", "obs__fridge_100_torr", "obs__fridge_t_k", "obs__main_return_1_psi",
+    names = ["obs__fridge_1000_torr", "obs__fridge_100_torr", "der__fridge_t_k", "obs__main_return_1_psi",
              "obs__main_return_2_psi", "act__rv_cmd_turns", "act__rv_pos_turns", "act__bv_cmd_turns",
              "act__bv_pos_turns", *D.RESISTORS_BY_HEIGHT]
     X = pd.DataFrame(RNG.normal(size=(100, len(names))), columns=names)
@@ -303,7 +303,7 @@ def test_report_states_fridge100_saturation(tmp_path):
     df = _frame()
     df.loc[df.index[:50], "obs__fridge_100_torr"] = 125.2
     report = (_cli(tmp_path, df) / "report.md").read_text()
-    m = re.search(r"Fridge/100 at or above 124 Torr: ([\d.]+) %", report)
+    m = re.search(r"Fridge/100 saturated \(at or above 125 Torr\): ([\d.]+) %", report)
     assert m and float(m.group(1)) > 0
 
 

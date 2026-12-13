@@ -37,13 +37,16 @@ verdicts in `plots/review.csv`; regenerating keeps them.
 ```bash
 .venv/bin/python -m fridge_twin.dataset                # L06-L08 -> outputs/dataset/
 .venv/bin/python -m fridge_twin.dataset --loads L07 --out /tmp/l07   # quick partial build
+.venv/bin/python -m fridge_twin.dataset --ask-rag      # also ask the ELOG RAG the set-point / nose-probe questions (cached)
 ```
 
 Writes `train.parquet` (L06 + L07) and `test.parquet` (L08): every minute of each load, US Central, with
-column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate observations), `phys__`
+column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate observations), `der__` (derived from them, e.g. bath temperature; never an observation), `phys__`
 (polarization, TE periods, Cernox) and `lbl__` (fills, episodes, mode from #1). Also `columns.csv` (units and
 sources), `setpoint_segments.csv` (inferred GV-bypass mode, pressure set point and temperature setpoint, with
-confidence), `plots/setpoint_<load>.png` and `data_card.md` (counts per split, missing data, known bad channels).
+confidence), `plots/setpoint_<load>.png` and `data_card.md` (counts per split, minutes per mode, how often each
+label fires in train and test, label parameters, missing data, known bad channels). The set-point columns are
+not causal: labels only, never observations. Real-data tests build into pytest's tmp dir, never `outputs/`.
 
 ## Observation selection (phase 1, issue #3)
 

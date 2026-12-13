@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pandas as pd
 
+from ..util import central, md_table
 from .pipeline import Labels
 
 TIME_FMT = "%Y-%m-%d %H:%M"
 FILL_TABLE = ["fill_id", "load", "type", "mode", "start", "end", "duration_min", "nose_start_pct",
-              "nose_end_pct", "max_run_turns", "max_bypass_turns", "reached_target", "overshoot",
+              "nose_end_pct", "max_run_turns", "max_bypass_turns", "reached_target", "overfill",
               "operator_lhe_drawn_L", "lhe_method", "magnet_slope_pre_L_per_h", "magnet_slope_post_L_per_h",
               "magnet_fill_ids", "logbook_ids", "confidence", "episode_id", "flags"]
 
@@ -25,15 +26,7 @@ def _fmt(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _md(df: pd.DataFrame) -> str:
-    if df.empty:
-        return "_none_\n"
-    df = _fmt(df).fillna("")
-    cols = [str(c) for c in df.columns]
-    lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
-    for row in df.itertuples(index=False):
-        lines.append("| " + " | ".join(str(v).replace("|", "/").replace("\n", " ") for v in row) + " |")
-    return "\n".join(lines) + "\n"
+
 
 
 def write_tables(lab: Labels, out: Path) -> dict[str, Path]:
@@ -66,7 +59,7 @@ def _counts(lab: Labels) -> pd.DataFrame:
             "cold fills (hold)": int((hold.type == "cold_fill").sum()),
             "top-ups (production)": int(((x["mode"] == "production") & (x.type == "top_up")).sum()),
             "cold fills (production)": int(((x["mode"] == "production") & (x.type == "cold_fill")).sum()),
-            "overshoots": int(x.overshoot.sum()),
+            "overfills": int(x.overfill.sum()),
             "fills in episodes": int((x.episode_id != "").sum()),
             "boil-off intervals": int((lab.boiloff.load == l.load_id).sum()),
             "episodes": len(ep),
@@ -82,8 +75,7 @@ def _counts(lab: Labels) -> pd.DataFrame:
 
 def _checks(lab: Labels) -> pd.DataFrame:
     """The issue's named examples, checked against the tables."""
-    tz = "America/Chicago"
-    T = lambda s: pd.Timestamp(s).tz_localize(tz)
+    T = central
     f, b, m = lab.fills, lab.boiloff, lab.mentions
     rows = []
     j17 = f[(f.start >= T("2024-06-17 01:15")) & (f.start <= T("2024-06-17 01:35"))]
@@ -99,9 +91,16 @@ def _checks(lab: Labels) -> pd.DataFrame:
                      "pass" if len(bo) and fills_in.empty else "FAIL",
                      "; ".join(f"{x.boiloff_id} {x.start:%m-%d %H:%M}-{x.end:%m-%d %H:%M}" for x in bo.itertuples())
                      or "no boil-off found"))
+    # ECL #5867 logs a fill started 08:31 and finished 09:33; the DAQ shows the Jun 26 fill at ~10:01-10:31, so
+    # both lines must be there, each matched to that fill or listed unmatched with it as the nearest event
     e = m[m.entry == "ECL #5867"]
-    rows.append(("ECL #5867 (Jun 26) is matched or listed as unmatched",
-                 "pass" if len(e) else "FAIL",
+    j26 = f[(f.start >= T("2024-06-26 08:00")) & (f.start <= T("2024-06-26 11:00"))]
+    stated = sorted(e.stated_start.dropna().dt.strftime("%H:%M"))
+    ok = (stated == ["08:31", "09:33"] and len(j26) == 1
+          and all(j26.fill_id.iloc[0] in (r.matched_id or "").split(";") or
+                  (r.match_kind == "none" and r.nearest_id == j26.fill_id.iloc[0]) for r in e.itertuples()))
+    rows.append(("ECL #5867 (Jun 26) start 08:31 and end 09:33 lines are matched to, or listed with, the Jun 26 fill",
+                 "pass" if ok else "FAIL",
                  "; ".join(f"{r.match_kind} {r.matched_id or ''} (nearest {r.nearest_id} {r.nearest_offset_min:+.0f} min)"
                            if r.match_kind == "none" else f"{r.match_kind} {r.matched_id}" for r in e.itertuples())))
     return pd.DataFrame(rows, columns=["check", "result", "detail"])
@@ -121,30 +120,36 @@ def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root
         "`exclusions.csv`, `logbook_mentions.csv`, `needs_confirmation.csv`.\n",
         "## Counts per load and type\n",
         "Production-mode fills are labelled (they are real fills) but fall outside the phase-1 episodes.\n",
-        _md(_counts(lab)),
+        md_table(_counts(lab)),
         "## Checks from the issue\n",
-        _md(_checks(lab)),
+        md_table(_checks(lab)),
         "## Fills\n",
-        _md(f[["fill_id", "load", "type", "mode", "start", "end", "nose_start_pct", "nose_end_pct",
-               "max_run_turns", "max_bypass_turns", "reached_target", "overshoot", "operator_lhe_drawn_L",
+        md_table(f[["fill_id", "load", "type", "mode", "start", "end", "nose_start_pct", "nose_end_pct",
+               "max_run_turns", "max_bypass_turns", "reached_target", "overfill", "operator_lhe_drawn_L",
                "logbook_ids", "confidence", "episode_id"]]),
-        "Cold fills that reach Heat-Ex Top do so by design (`overshoot` is False); a top-up that reaches "
-        "Heat-Ex Top is flagged as an overshoot.\n",
+        "Cold fills that reach Heat-Ex Top do so by design (`overfill` is False); a top-up that reaches "
+        "Heat-Ex Top is flagged as an overfill: liquid past a top-up's target (Heat-Ex Bottom) is only seen when it "
+        "reaches Heat-Ex Top, the next sensor up.\n",
         "## Boil-off cooling\n",
-        _md(lab.boiloff[["boiloff_id", "load", "start", "end", "duration_h", "nose_dry_start", "nose_dry_end",
-                         "refilled_at", "min_sep_slm", "logbook_ids", "flags"]]),
+        md_table(lab.boiloff[["boiloff_id", "load", "start", "end", "duration_h", "nose_dry_start", "nose_dry_end",
+                         "next_fill_at", "min_sep_slm", "logbook_ids", "flags"]]),
         "`nose_dry_start`/`nose_dry_end`: the dry spell (nose <= 1%, or the probe reading 100% while the "
-        "resistors say dry) overlapping the interval or the 6 h before it. `refilled_at`: the first fill "
+        "resistors say dry) overlapping the interval or the 6 h before it. `next_fill_at`: the first fill "
         "after it went dry.\n",
         "## Episodes\n",
-        _md(lab.episodes),
+        md_table(lab.episodes.drop(columns="over_max_reason")),
+        f"### Episodes longer than {p['episodes'].max_episode_h:g} h\n",
+        "An episode is cut only at a fill end that leaves a fill for the rest (so each starts with a full "
+        "nose), and a boil-off recovery is never split, so some run past the maximum:\n",
+        md_table(lab.episodes[lab.episodes.over_max_reason != ""][["episode_id", "load", "episode_type", "duration_h",
+                                                               "over_max_reason"]]),
         "### Excluded windows\n",
-        _md(lab.exclusions.groupby(["load", "reason"]).agg(windows=("start", "size"), hours=("duration_h", "sum"))
+        md_table(lab.exclusions.groupby(["load", "reason"]).agg(windows=("start", "size"), hours=("duration_h", "sum"))
             .round(1).reset_index()),
         "Every window, with its detail, is in `exclusions.csv`.\n",
         "## Valve openings that are not fills\n",
-        _md(nf.groupby(["load", "kind"]).size().rename("count").reset_index()),
-        _md(nf[~nf.kind.isin(["production_feed", "feed"])][["non_fill_id", "load", "kind", "start", "end",
+        md_table(nf.groupby(["load", "kind"]).size().rename("count").reset_index()),
+        md_table(nf[~nf.kind.isin(["production_feed", "feed"])][["non_fill_id", "load", "kind", "start", "end",
                                                              "reason", "logbook_ids"]]),
         "`feed` (sub-turn opening with the nose already full) and `production_feed` (continuous feed with the "
         "boosters on) rows are listed in `non_fills.csv`.\n",
@@ -154,18 +159,18 @@ def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root
         f"{p['detect'].kick_max_bypass_turns} turns), usually right after Heat-Ex Bottom goes dry; Heat-Ex "
         "Bottom comes back wet. Like Jun 13 2024 16:50 and 17:25. Operators sometimes log these as fills "
         "(e.g. ECL #5493).\n",
-        _md(nf[nf.kind == "production_kick"][["non_fill_id", "load", "start", "end", "duration_min",
+        md_table(nf[nf.kind == "production_kick"][["non_fill_id", "load", "start", "end", "duration_min",
                                               "max_run_turns", "max_bypass_turns", "logbook_ids"]]),
         "Near misses, still labelled fills: production-mode openings with the nose already full that "
         "last at most 10 min, or open the bypass, or start from a closed valve.\n",
-        _md(f[(f["mode"] == "production") & (f.nose_start_pct >= 99) & (f.duration_min <= 10)]
+        md_table(f[(f["mode"] == "production") & (f.nose_start_pct >= 99) & (f.duration_min <= 10)]
             [["fill_id", "load", "start", "end", "duration_min", "max_run_turns", "max_bypass_turns",
               "reached_target", "logbook_ids"]]),
         "## Logbook matching\n",
         f"{len(m)} fridge-fill mentions in the logbooks during the loads: "
         + ", ".join(f"{k} {v}" for k, v in m.match_kind.value_counts().items()) + ".\n",
         "### Mentions not matched to any labelled event\n",
-        _md(m[m.match_kind == "none"][["mention_id", "entry", "ref_time", "stated_start", "phase", "text",
+        md_table(m[m.match_kind == "none"][["mention_id", "entry", "ref_time", "stated_start", "phase", "text",
                                        "nearest_id", "nearest_offset_min"]]),
         "`nearest_offset_min`: minutes from the stated time to the nearest event (its start for a start "
         "line, its end for an end line); + means the event came later.\n",
@@ -225,7 +230,9 @@ level reading, and the draw is left empty (`magnet_fill_overlap`).
 unknown pump state, >= {e['atm_torr']:.0f} Torr (1 atm), magnet quenches (`quenches.csv`; +{e['soft_quench_h']:g} h
 soft, +{e['hard_quench_h']:g} h hard) and data gaps >= {e['gap_min']} min are excluded. The remaining stretches with
 a hold-mode fill are split at fill ends into pieces of {e['min_episode_h']:g}-{e['max_episode_h']:g} h where
-possible; stretches shorter than {e['min_stretch_h']:g} h or with no fill are listed as excluded.
+possible; stretches shorter than {e['min_stretch_h']:g} h or with no fill are listed as excluded. Boil-off cooling
+(and a fill straight after it) is never excluded as production; a stretch with boil-off but no hold-mode fill is
+one `boiloff` episode (a recovery), not split.
 
 **Logbook matching** (`fridge_twin/labels/logbook.py`). Fridge-fill lines are found in ELOG + ECL and their
 clock times read relative to the comment or entry time; a start line is matched to the fill start (up to 60 min

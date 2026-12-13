@@ -44,12 +44,12 @@ def test_boiloff_periods_are_boiloff_not_fills(lab, start, end):
         assert inside.empty
 
 
-def test_jul7_dry_spell_and_refill(lab):
+def test_jul7_dry_spell_and_next_fill(lab):
     b = lab.boiloff[lab.boiloff.start.dt.date == pd.Timestamp("2024-07-07").date()].iloc[0]
     assert abs(b.nose_dry_start - T("2024-07-07 11:13")) <= pd.Timedelta(minutes=15)
     assert abs(b.nose_dry_end - T("2024-07-08 02:22")) <= pd.Timedelta(minutes=15)
-    refill = lab.fills[lab.fills.start == b.refilled_at].iloc[0]
-    assert refill.type == "cold_fill"
+    next_fill = lab.fills[lab.fills.start == b.next_fill_at].iloc[0]
+    assert next_fill.type == "cold_fill"
 
 
 def test_ecl_5867_is_listed(lab):
@@ -86,3 +86,9 @@ def test_review_plots_are_written_and_review_csv_keeps_verdicts(lab, tmp_path):
     _write_review(pdir, renumbered)
     moved = pd.read_csv(pdir / "review.csv", dtype=str, keep_default_na=False).set_index("id")
     assert moved.loc["F046", "verdict"] == "ok" and "F047" not in moved.index
+
+
+def test_every_report_check_passes(lab):
+    from fridge_twin.labels.report import _checks
+    chk = _checks(lab)
+    assert len(chk) == 4 and (chk.result == "pass").all(), chk.to_string()
