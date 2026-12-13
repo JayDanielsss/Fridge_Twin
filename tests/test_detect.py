@@ -114,3 +114,15 @@ def test_longer_production_opening_that_fills_the_nose_is_still_a_fill():
 def test_params_are_overridable():
     f = add_blip(hold_frame(), "2024-06-17 02:00", minutes=1, turns=0.9)
     assert detect(f, Params(open_turns=1.0)).non_fills.empty
+
+
+def test_a_production_kick_inside_the_feed_splits_the_feed_interval():
+    f = hold_frame(hours=4)
+    f["pump"] = "boosters"
+    f["nose"] = 100.0
+    f["rv"] = 0.6                                   # continuous feed
+    k = pd.Timestamp("2024-06-17 02:00").tz_localize("America/Chicago")
+    f.loc[k:k + pd.Timedelta(minutes=1), "rv"] = 2.5   # kick
+    nf = detect(f).non_fills.sort_values("start")
+    assert (nf.start.iloc[1:].to_numpy() > nf.end.iloc[:-1].to_numpy()).all()
+    assert list(nf.kind) == ["production_feed", "production_kick", "production_feed"]

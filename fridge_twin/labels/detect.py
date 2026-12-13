@@ -193,7 +193,12 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
         mode.loc[a:b] = "non_fill"
         non_fills.append({k: row[k] for k in NON_FILL_COLUMNS if k in row} | dict(kind=kind, reason=reason))
 
+    # bridge short gaps in the feed, but never across a candidate opening (a kick, blip or fill inside the
+    # feed keeps its own interval, so no minute is in two events)
+    feed_bridged = pd.Series(False, index=f.index)
     for a, b in bridge(runs(feed), p.merge_gap_min):
+        feed_bridged.loc[a:b] = True
+    for a, b in runs(feed_bridged & ~candidate):
         x = _span(f, a, b)
         non_fills.append(dict(start=a, end=b, kind="production_feed", mode="production",
                               duration_min=int((b - a) / MIN) + 1,

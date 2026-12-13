@@ -1,7 +1,7 @@
 """Turn #1's interval labels (fills, non-fills, boil-off, episodes, exclusions) into per-minute columns.
 
-Interval ends are inclusive. Where intervals touch (one episode ends on the minute the next starts), the
-later one wins. `lbl__mode` is the fridge's operating mode, priority boiloff > production (boosters on) >
+Every interval is closed ([start, end], both minutes included), the convention #1's tables use. Intervals of
+one kind (episodes, fills, non-fills, boil-off) never share a minute; `_paint` raises if they do. `lbl__mode` is the fridge's operating mode, priority boiloff > production (boosters on) >
 pump_off > no_data > hold. #1's exclusions (production, quench, no fill, ...) say why a minute is outside an
 episode, not a mode, so they go in `lbl__excluded_reason` only.
 """
@@ -14,9 +14,18 @@ import pandas as pd
 from ..labels.detect import Params
 
 
-def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str]) -> None:
-    """Write df[src] into out[dst] for the minutes of each interval (rows in start order)."""
-    for r in df.sort_values("start").itertuples(index=False):
+def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str], overlap_ok: bool = False) -> None:
+    """Write df[src] into out[dst] for the minutes of each closed interval [start, end] (rows in start order).
+
+    Raises if two intervals share a minute, unless `overlap_ok` (then the later start wins)."""
+    df = df.sort_values("start")
+    if not overlap_ok and len(df) > 1:
+        clash = df.start.iloc[1:].to_numpy() <= df.end.iloc[:-1].to_numpy()
+        if clash.any():
+            k = int(clash.argmax())
+            ids = df.iloc[[k, k + 1], 0].tolist()
+            raise ValueError(f"intervals {ids[0]} and {ids[1]} overlap (closed intervals must not share a minute)")
+    for r in df.itertuples(index=False):
         sel = (out.index >= r.start) & (out.index <= r.end)
         for src, dst in cols.items():
             out.loc[sel, dst] = getattr(r, src)
@@ -34,7 +43,7 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
                             "operator_lhe_drawn_L": "lbl__fill_lhe_drawn_l"})
     _paint(out, lab.non_fills, {"kind": "lbl__non_fill_kind"})
     _paint(out, lab.boiloff, {"boiloff_id": "lbl__boiloff_id"})
-    _paint(out, lab.exclusions, {"reason": "lbl__excluded_reason"})
+    _paint(out, lab.exclusions, {"reason": "lbl__excluded_reason"}, overlap_ok=True)
     out["lbl__fill_lhe_drawn_l"] = out["lbl__fill_lhe_drawn_l"].astype(float)
 
     p = pump.reindex(index).fillna("no data")

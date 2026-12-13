@@ -7,12 +7,15 @@ Excluded (each listed with its reason, clipped to the load):
     atm_window       fridge at >= 1 atm (Fridge/1000 >= `atm_torr`; load/unload, R08)
     quench           a magnet quench, from `quenches.csv`, for `soft_quench_h` / `hard_quench_h`
     data_gap         valve or nose reading missing for >= `gap_min` minutes
+    partial_fill     the part of a fill cut off by one of the above (an episode never opens or closes mid-fill)
     no_fill          an allowed stretch with no fill in it (an episode must contain a fill)
     fragment         an allowed stretch shorter than `min_episode_h`
 
 The allowed stretches left over are split into episodes of about `min_episode_h`..`max_episode_h`,
 always at the end of a fill, so each episode starts with a full nose and contains the level falling,
 the decision to fill and the fill. A piece left without a fill is merged back into the one before.
+Intervals are closed ([start, end], both minutes included) and never share a minute: an episode cut at a
+fill ends on the fill's last minute, and the next one starts on the minute after it.
 """
 
 from __future__ import annotations
@@ -51,7 +54,10 @@ def load_quenches(path: Path = QUENCHES_CSV) -> pd.DataFrame:
 
 
 def split_stretch(start, end, fill_ends, p: EpisodeParams) -> list[tuple]:
-    """Split [start, end] at fill ends into pieces of min..max hours (see module doc)."""
+    """Split [start, end] at fill ends into pieces of min..max hours (see module doc).
+
+    Pieces are closed intervals that never share a minute: a piece cut at a fill end `t` is (.., t) and the
+    next one starts at t + 1 min."""
     ends = sorted(t for t in fill_ends if start < t < end)
     lo_h, hi_h = pd.Timedelta(hours=p.min_episode_h), pd.Timedelta(hours=p.max_episode_h)
     pieces, cur = [], start
@@ -68,12 +74,12 @@ def split_stretch(start, end, fill_ends, p: EpisodeParams) -> list[tuple]:
         else:
             break
         pieces.append((cur, cut))
-        cur = cut
+        cur = cut + MIN
     pieces.append((cur, end))
     # a piece with no fill ending inside it is merged into the piece before
     merged: list[tuple] = []
     for a, b in pieces:
-        has_fill = any(a < t <= b for t in ends)
+        has_fill = any(a <= t <= b for t in ends)
         if merged and not has_fill:
             merged[-1] = (merged[-1][0], b)
         else:
@@ -127,6 +133,9 @@ def cut_episodes(f: pd.DataFrame, loads: pd.DataFrame, fills: pd.DataFrame, boil
                 ex_rows.append(dict(load=ld.load_id, start=a, end=b, duration_h=_hours(a, b),
                                     reason=reason, detail=_detail(reason, detail, a)))
         for a, b in runs(~excluded):
+            a, b = _trim_to_whole_fills(a, b, fills, ld.load_id, ex_rows)
+            if a > b:
+                continue
             in_stretch = hold_fills[(hold_fills.start >= a) & (hold_fills.end <= b)]
             if (b - a) < pd.Timedelta(hours=p.min_stretch_h):
                 if len(in_stretch) or (b - a) >= 30 * MIN:
@@ -140,7 +149,7 @@ def cut_episodes(f: pd.DataFrame, loads: pd.DataFrame, fills: pd.DataFrame, boil
                                     reason="no_fill", detail="allowed stretch with no hold-mode fill"))
                 continue
             for s, e in split_stretch(a, b, list(in_stretch.end), p):
-                these = in_stretch[(in_stretch.start >= s) & (in_stretch.start < e)]
+                these = in_stretch[(in_stretch.start >= s) & (in_stretch.start <= e)]
                 bos = boiloff[(boiloff.start <= e) & (boiloff.end >= s)] if len(boiloff) else boiloff
                 n += 1
                 ep_rows.append(dict(episode_id=f"E{n:03d}", load=ld.load_id, start=s, end=e,
@@ -153,6 +162,24 @@ def cut_episodes(f: pd.DataFrame, loads: pd.DataFrame, fills: pd.DataFrame, boil
     if len(ex):
         ex = ex.sort_values(["start", "reason"], kind="stable").reset_index(drop=True)
     return ep, ex
+
+
+def _trim_to_whole_fills(a, b, fills: pd.DataFrame, load_id: str, ex_rows: list) -> tuple:
+    """Move a stretch's edges off any fill that straddles them, so an episode never opens or closes inside a
+    fill (it would start mid-fill instead of with a full nose). The trimmed minutes are a `partial_fill`
+    exclusion."""
+    if not len(fills):
+        return a, b
+    for r in fills[(fills.start < a) & (fills.end >= a)].itertuples():
+        cut = min(r.end, b)
+        ex_rows.append(dict(load=load_id, start=a, end=cut, duration_h=_hours(a, cut), reason="partial_fill",
+                            detail=f"stretch opens inside fill {r.fill_id}"))
+        a = cut + MIN
+    for r in fills[(fills.start <= b) & (fills.end > b) & (fills.start >= a)].itertuples():
+        ex_rows.append(dict(load=load_id, start=r.start, end=b, duration_h=_hours(r.start, b),
+                            reason="partial_fill", detail=f"stretch closes inside fill {r.fill_id}"))
+        b = r.start - MIN
+    return a, b
 
 
 def _detail(reason: str, detail: str, start) -> str:

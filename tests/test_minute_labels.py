@@ -95,3 +95,22 @@ def test_nose_fault_is_full_reading_with_dry_ann_plate():
 def test_float_noise_from_minute_averages_does_not_break_a_run():
     nose = pd.Series(91.126, IDX[:30]) + np.where(np.arange(30) % 2, 5e-14, 0.0)
     assert nose_stale(nose).all()
+
+
+def test_touching_episodes_do_not_share_a_minute():
+    eps = pd.DataFrame(dict(episode_id=["E001", "E002"], start=[T("2024-06-17 00:00"), T("2024-06-17 10:18")],
+                            end=[T("2024-06-17 10:17"), T("2024-06-17 23:59")]))
+    fills = pd.DataFrame(dict(fill_id=["F001"], type=["top_up"], start=[T("2024-06-17 10:00")],
+                              end=[T("2024-06-17 10:17")], operator_lhe_drawn_L=[4.2], episode_id=["E001"]))
+    out = minute_labels(IDX, _lab(episodes=eps, fills=fills), PUMP)
+    assert out.loc[T("2024-06-17 10:17"), "lbl__episode_id"] == "E001"   # the fill's last minute
+    assert out.loc[T("2024-06-17 10:18"), "lbl__episode_id"] == "E002"
+    assert out.lbl__episode_id.notna().sum() == len(IDX)
+
+
+def test_overlapping_intervals_of_one_kind_are_an_error():
+    eps = pd.DataFrame(dict(episode_id=["E001", "E002"], start=[T("2024-06-17 00:00"), T("2024-06-17 10:17")],
+                            end=[T("2024-06-17 10:17"), T("2024-06-17 23:59")]))
+    import pytest
+    with pytest.raises(ValueError, match="E001.*E002|overlap"):
+        minute_labels(IDX, _lab(episodes=eps), PUMP)
