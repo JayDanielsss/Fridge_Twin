@@ -1,0 +1,114 @@
+"""Observation selection (#3) on synthetic frames."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from fridge_twin.obs_select import data as D
+
+RNG = np.random.default_rng(0)
+
+
+def _frame(n: int = 240) -> pd.DataFrame:
+    """Train-split-shaped frame: hold episode, a fill, production, plus fridge-like channels."""
+    idx = pd.date_range("2024-06-17", periods=n, freq="1min", tz="America/Chicago")
+    t = np.linspace(0, 1, n)
+    f = pd.DataFrame(index=idx)
+    f["lbl__split"] = "train"
+    f["lbl__mode"] = "hold"
+    f.loc[f.index[-40:], "lbl__mode"] = "production"
+    f["lbl__episode_id"] = "E01"
+    f.loc[f.index[-40:], "lbl__episode_id"] = None
+    f["lbl__fill_id"] = None
+    f.loc[f.index[100:120], "lbl__fill_id"] = "F01"
+    f["lbl__nose_level_fault"] = False
+    f.loc[f.index[10:15], "lbl__nose_level_fault"] = True
+    f["obs__fridge_100_torr"] = 1 + 99 * t + RNG.normal(0, 0.1, n)          # positive, wide -> log
+    f["obs__fridge_1000_torr"] = f.obs__fridge_100_torr - 2.0                 # goes below zero -> linear
+    f["obs__main_return_1_psi"] = -0.5 + t + RNG.normal(0, 0.01, n)          # negative -> linear
+    f["obs__nose_lhe_pct"] = 100 - 50 * t
+    f["obs__heat_ex_top_ohm"] = 1000 + 400 * t
+    f["obs__ivc_torr"] = 1e-6
+    f["obs__insert_1_ohm"] = np.nan
+    f["obs__insert_5_ohm"] = np.nan
+    f["obs__fridge_t_k"] = 1.5 + t
+    for v in ("rv", "bv"):
+        f[f"act__{v}_pos_turns"] = RNG.uniform(0, 3, n)
+        f[f"act__{v}_cmd_turns"] = f[f"act__{v}_pos_turns"] + RNG.normal(0, 0.01, n)
+    f["act__gvb_pos_turns"] = RNG.uniform(0, 0.28, n)
+    f["ctx__magnet_lhe_l"] = 60.0
+    return f
+
+
+def test_load_train_never_opens_test(tmp_path, monkeypatch):
+    df = _frame()
+    df.to_parquet(tmp_path / "train.parquet")
+    df.assign(lbl__split="test").to_parquet(tmp_path / "test.parquet")
+    opened: list[str] = []
+    real = pd.read_parquet
+
+    def spy(path, *a, **k):
+        opened.append(str(path))
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(pd, "read_parquet", spy)
+    out = D.load_train(tmp_path)
+    assert len(out) == len(df)
+    assert opened and not any(p.endswith("test.parquet") for p in opened)
+
+
+def test_load_train_rejects_test_rows(tmp_path):
+    df = _frame()
+    df.iloc[:3, df.columns.get_loc("lbl__split")] = "test"
+    df.to_parquet(tmp_path / "train.parquet")
+    with pytest.raises(ValueError):
+        D.load_train(tmp_path)
+
+
+def test_fit_rows_hold_episode_and_fills_only():
+    df = _frame()
+    df.loc[df.index[-5:], "lbl__fill_id"] = "F02"     # a fill inside production still counts
+    m = D.fit_rows(df)
+    assert not m.iloc[10:15].any()                     # nose fault
+    assert m.iloc[100:120].all()
+    assert not m.iloc[-40:-5].any() and m.iloc[-5:].all()
+    assert m.sum() == 200 - 5 + 5
+
+
+def test_log_only_positive_wide_columns():
+    fit = D.build_fit_data(_frame())
+    assert "obs__fridge_100_torr" in fit.logged
+    assert "obs__fridge_1000_torr" not in fit.logged
+    assert "obs__main_return_1_psi" not in fit.logged
+    assert "obs__heat_ex_top_ohm" not in fit.logged    # span < 10x
+    assert not any(c.startswith("act__") for c in fit.logged)   # valve positions never logged
+    assert np.allclose(fit.X.mean(), 0, atol=1e-9) and np.allclose(fit.X.std(ddof=0), 1)
+
+
+def test_constant_columns_left_out():
+    fit = D.build_fit_data(_frame())
+    assert fit.constant == ["obs__ivc_torr"]
+    assert "obs__ivc_torr" not in fit.X
+
+
+def test_nan_rows_counted():
+    df = _frame()
+    df.iloc[30:37, df.columns.get_loc("obs__nose_lhe_pct")] = np.nan
+    fit = D.build_fit_data(df)
+    assert fit.n_rows_selected == 195 and fit.n_rows_dropped_nan == 7 and len(fit.X) == 188
+    assert fit.raw.index.equals(fit.X.index)
+
+
+def test_no_fit_rows_raises():
+    df = _frame().assign(lbl__mode="production", lbl__fill_id=None)
+    with pytest.raises(ValueError, match="no fit rows"):
+        D.build_fit_data(df)
+
+
+def test_inserts_not_candidates():
+    c = D.candidates(_frame())
+    assert not set(c) & set(D.INSERT_CHANNELS)
+    assert {"act__rv_pos_turns", "act__rv_cmd_turns", "act__gvb_pos_turns", "obs__fridge_t_k"} <= set(c)
+    assert not any(x.startswith("ctx__") for x in c)
