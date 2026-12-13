@@ -18,6 +18,43 @@ from .analysis import PCAResult  # noqa: E402
 from .data import MUST_KEEP, FitData  # noqa: E402
 
 SATURATION_TORR = 124.0
+SATURATION_NOTE_PCT = 5.0       # above this share of fit minutes, the report and the ADR say what it means
+MODE_FRACTION = 0.5             # a kept singleton reading one value more than half the time is flagged
+WEAK_CORR = 0.3                 # ... as is one with no partner above this |r|
+
+
+def _saturation_pct(fit: FitData) -> float:
+    if "obs__fridge_100_torr" not in fit.raw:
+        return float("nan")
+    return float((fit.raw["obs__fridge_100_torr"] >= SATURATION_TORR).mean() * 100)
+
+
+def _saturation_text(fit: FitData) -> str | None:
+    sat = _saturation_pct(fit)
+    if not sat > SATURATION_NOTE_PCT:
+        return None
+    hi = fit.raw.loc[fit.raw.get("obs__fridge_100_torr", pd.Series(dtype=float)) >= SATURATION_TORR]
+    rng = ""
+    if "obs__fridge_1000_torr" in hi and len(hi):
+        q = hi["obs__fridge_1000_torr"].quantile([0.0, 0.5, 1.0]).round(0)
+        rng = f" (Fridge/1000 reads {q.iloc[0]:.0f}-{q.iloc[2]:.0f} Torr there, median {q.iloc[1]:.0f})"
+    return (f"Fridge/100 is saturated at ~125 Torr in {sat:.1f} % of fit minutes{rng}. With Fridge/1000 dropped as "
+            "redundant, the agent cannot see fridge pressure above ~125 Torr. **Decision for Jay**: keep "
+            "Fridge/1000 as well, or accept the blind range.")
+
+
+def low_information(fit: FitData, table: pd.DataFrame) -> pd.DataFrame:
+    """Kept non-must-keep channels that look stuck (one value most of the time) or correlate with nothing."""
+    rows = []
+    for r in table[table.kept & ~table.channel.isin(MUST_KEEP)].itertuples():
+        if r.channel not in fit.raw:
+            continue
+        mode_frac = float(fit.raw[r.channel].round(6).value_counts(normalize=True).iloc[0])
+        if mode_frac > MODE_FRACTION or not r.corr_value >= WEAK_CORR:
+            rows.append(dict(channel=r.channel, mode_fraction=round(mode_frac, 3),
+                             max_abs_corr=round(float(r.corr_value), 3), with_=r.max_abs_corr_with))
+    return pd.DataFrame(rows, columns=["channel", "mode_fraction", "max_abs_corr", "with_"]).rename(
+        columns={"with_": "with"})
 
 
 def _scree(pca: PCAResult, path: Path) -> None:
@@ -55,8 +92,9 @@ def _dendrogram(Z: np.ndarray, labels: list[str], threshold: float, path: Path) 
 
 def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFrame, threshold: float,
             argv: list[str]) -> str:
-    sat = float((fit.raw["obs__fridge_100_torr"] >= SATURATION_TORR).mean() * 100) \
-        if "obs__fridge_100_torr" in fit.raw else float("nan")
+    sat = _saturation_pct(fit)
+    sat_txt = _saturation_text(fit)
+    low = low_information(fit, table)
     multi = table[table.cluster_id >= 0].groupby("cluster_id").filter(lambda g: len(g) > 1)
     cum = np.cumsum(pca.explained)
     chk = checks.assign(abs_r=checks.abs_r.round(3),
@@ -77,7 +115,9 @@ def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFr
         f"{fit.n_rows_dropped_nan}; used: {len(fit.X)}.",
         f"- Channels fitted: {fit.X.shape[1]}. Constant on fit rows: {', '.join(fit.constant) or 'none'}.",
         f"- log10 before standardizing: {', '.join(fit.logged) or 'none'}.",
-        f"- Fridge/100 at or above 124 Torr: {sat:.1f} % of fit minutes (it saturates at ~125 Torr).",
+        f"- Fridge/100 at or above 124 Torr: {sat:.1f} % of fit minutes (it saturates at ~125 Torr)."
+        if sat == sat else "- Fridge/100 is not among the fitted channels (missing or constant).",
+        *([f"- {sat_txt}"] if sat_txt else []),
         "",
         "## PCA",
         "",
@@ -93,6 +133,12 @@ def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFr
         f"## Kept ({len(kept)})",
         "",
         _md(kept[["channel", "cluster_id", "reason"]].reset_index(drop=True)),
+        "## Low-information channels (to review)",
+        "",
+        f"Kept singletons that read one value in more than {MODE_FRACTION:.0%} of fit minutes or have no partner "
+        f"above |r| = {WEAK_CORR}: possibly stuck or dead gauges. Exclude them in `priority.csv` if so.",
+        "",
+        _md(low) if len(low) else "None.\n",
         "## Review",
         "",
         "- `fridge_twin/obs_select/priority.csv` (rank within a cluster, and `exclude_reason`) is an initial "
@@ -110,7 +156,8 @@ def _same(table: pd.DataFrame, a: str, b: str) -> bool | None:
     return bool(ids[a] == ids[b])
 
 
-def _adr(table: pd.DataFrame, pca: PCAResult, threshold: float) -> str:
+def _adr(table: pd.DataFrame, pca: PCAResult, threshold: float, fit: FitData) -> str:
+    sat_txt = _saturation_text(fit)
     kept, dropped = table[table.kept], table[~table.kept]
     return "\n".join([
         "# ADR-0003: Observation space (draft)",
@@ -136,6 +183,7 @@ def _adr(table: pd.DataFrame, pca: PCAResult, threshold: float) -> str:
         "## Consequences",
         "- The environment (#5) exposes exactly the kept channels; the twins (#6, #7) must predict them.",
         "- Valve positions are the measured pots, not the commands.",
+        *([f"- {sat_txt}"] if sat_txt else []),
         "- Rerun `python -m fridge_twin.obs_select` if the dataset or `priority.csv` changes.",
         "",
     ])
@@ -155,5 +203,5 @@ def write_outputs(out: Path, fit: FitData, corr: pd.DataFrame, Z: np.ndarray, cl
     _scree(pca, p["scree"])
     _dendrogram(Z, list(clusters.index), threshold, p["dendrogram"])
     p["report"].write_text(_report(fit, pca, table, checks, threshold, argv))
-    p["adr"].write_text(_adr(table, pca, threshold))
+    p["adr"].write_text(_adr(table, pca, threshold, fit))
     return p

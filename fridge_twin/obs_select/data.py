@@ -76,13 +76,18 @@ def candidates(df: pd.DataFrame) -> list[str]:
 
 
 def build_fit_data(df: pd.DataFrame) -> FitData:
+    missing = [c for c in MUST_KEEP if c not in df.columns]
+    if missing:
+        raise ValueError(f"must-keep channels missing from the dataset: {', '.join(missing)}")
     sel = df.loc[fit_rows(df), candidates(df)].astype(float)
     if sel.empty:
         raise ValueError("no fit rows")
     raw = sel.dropna()
     if raw.empty:
         raise ValueError("no fit rows (all have a missing candidate)")
-    constant = [c for c in raw.columns if raw[c].nunique() <= 1]
+    # Relative tolerance: a pegged reading can differ only in float rounding (5051.699999999999 vs ...0003).
+    spread = raw.max() - raw.min()
+    constant = [c for c in raw.columns if spread[c] <= 1e-9 * max(raw[c].abs().max(), 1.0)]
     raw = raw.drop(columns=constant)
     lo, hi = raw.min(), raw.max()
     logged = [c for c in raw.columns

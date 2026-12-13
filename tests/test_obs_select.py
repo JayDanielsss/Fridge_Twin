@@ -30,6 +30,9 @@ def _frame(n: int = 240) -> pd.DataFrame:
     f["obs__main_return_1_psi"] = -0.5 + t + RNG.normal(0, 0.01, n)          # negative -> linear
     f["obs__nose_lhe_pct"] = 100 - 50 * t
     f["obs__heat_ex_top_ohm"] = 1000 + 400 * t
+    f["obs__heat_ex_bottom_ohm"] = 1000 + 450 * t ** 2 + RNG.normal(0, 20, n)
+    f["obs__ann_plate_top_ohm"] = 1500 - 400 * t + RNG.normal(0, 20, n)
+    f["obs__separator_return_slm"] = RNG.normal(10, 1, n)
     f["obs__ivc_torr"] = 1e-6
     f["obs__insert_1_ohm"] = np.nan
     f["obs__insert_5_ohm"] = np.nan
@@ -313,3 +316,34 @@ def test_mostly_tied_linear_pair_clusters():
     X = (X - X.mean()) / X.std(ddof=0)
     assert A.abs_corr(X).loc["cmd", "pos"] > 0.99
     assert A.cluster(A.abs_corr(X), 0.95)[0].nunique() == 1
+
+
+# --- Final review fixes ---------------------------------------------------------------------------
+def test_float_noise_constant_is_constant():
+    df = _frame()
+    df["obs__ann_plate_bar_ohm"] = 5051.7 + 1e-12 * RNG.normal(size=len(df))
+    fit = D.build_fit_data(df)
+    assert "obs__ann_plate_bar_ohm" in fit.constant and "obs__ann_plate_bar_ohm" not in fit.X
+
+
+def test_missing_must_keep_raises():
+    df = _frame().drop(columns=["obs__heat_ex_top_ohm"])
+    with pytest.raises(ValueError, match="obs__heat_ex_top_ohm"):
+        D.build_fit_data(df)
+
+
+def test_report_lists_low_information_channels(tmp_path):
+    df = _frame()
+    stuck = np.full(len(df), -0.192)
+    stuck[::10] = -0.5 + RNG.normal(0, 0.01, len(stuck[::10]))
+    df["obs__main_return_2_psi"] = stuck
+    report = (_cli(tmp_path, df) / "report.md").read_text()
+    sec = report.split("## Low-information channels", 1)[1].split("\n## ", 1)[0]
+    assert "obs__main_return_2_psi" in sec
+
+
+def test_adr_states_fridge100_saturation(tmp_path):
+    df = _frame()
+    df.loc[df.index[:80], "obs__fridge_100_torr"] = 125.2
+    adr = (_cli(tmp_path, df) / "adr-0003-draft.md").read_text()
+    assert "saturat" in adr and "Fridge/1000" in adr

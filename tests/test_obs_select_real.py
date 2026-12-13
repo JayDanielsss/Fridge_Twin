@@ -26,7 +26,10 @@ def test_must_keeps_kept(out):
 
 def test_every_check_present(out):
     chk = pd.read_csv(out / "redundancy_checks.csv")
-    assert len(chk) == 13 and chk.abs_r.notna().all()
+    sel = pd.read_csv(out / "selection.csv").set_index("channel")
+    constant = set(sel.index[sel.reason == "constant on fit rows"])
+    assert len(chk) == 13
+    assert (chk.abs_r.notna() | chk.a.isin(constant) | chk.b.isin(constant)).all()
 
 
 def test_report_has_n95(out):
