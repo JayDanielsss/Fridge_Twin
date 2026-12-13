@@ -17,6 +17,8 @@ def spearman_abs(X: pd.DataFrame) -> pd.DataFrame:
 
 def cluster(corr: pd.DataFrame, threshold: float) -> tuple[pd.Series, np.ndarray]:
     """Average-linkage clusters on 1 - |rho|, cut so members are correlated at |rho| >= threshold on average."""
+    if len(corr) < 2:
+        return pd.Series(1, index=corr.index, name="cluster_id"), np.empty((0, 4))
     d = (1.0 - corr).clip(lower=0.0).to_numpy(copy=True)
     np.fill_diagonal(d, 0.0)
     Z = linkage(squareform(d, checks=False), method="average")

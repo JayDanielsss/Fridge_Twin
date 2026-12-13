@@ -151,3 +151,110 @@ def test_pca_has_no_scores():
     r = A.pca(X)
     assert {f.name for f in fields(r)} == {"explained", "loadings", "n95"}
     assert not hasattr(r, "scores")
+
+
+# --- Task 3: keep/drop table and redundancy checks -----------------------------------------------
+from fridge_twin.obs_select import select as SEL  # noqa: E402
+
+COLS = ["channel", "cluster_id", "kept", "reason", "max_abs_corr_with", "corr_value", "top_pc_loading"]
+
+
+def _fit(cols: dict[str, np.ndarray]) -> D.FitData:
+    raw = pd.DataFrame(cols)
+    X = (raw - raw.mean()) / raw.std(ddof=0)
+    return D.FitData(X=X, raw=raw, logged=[], n_rows_selected=len(raw), n_rows_dropped_nan=0)
+
+
+def _run(cols, priority=None, constant=()):
+    fit = _fit(cols)
+    fit.constant = list(constant)
+    corr = A.spearman_abs(fit.X)
+    ids, _ = A.cluster(corr, 0.95)
+    pr = priority if priority is not None else pd.DataFrame(columns=["channel", "rank", "exclude_reason"])
+    t = SEL.select(fit, corr, ids, A.pca(fit.X), pr)
+    return t.set_index("channel"), ids
+
+
+def _row(t, c):
+    return t.loc[c]
+
+
+def test_table_columns_exact():
+    a = RNG.normal(size=300)
+    t, _ = _run({"obs__x": a, "obs__y": RNG.normal(size=300)})
+    assert list(t.reset_index().columns) == COLS
+
+
+def test_must_keep_never_dropped():
+    a = RNG.normal(size=300)
+    t, ids = _run({"obs__nose_lhe_pct": a + RNG.normal(0, 0.01, 300), "obs__z": 3 * a,
+                   "obs__other": RNG.normal(size=300)})
+    assert ids["obs__nose_lhe_pct"] == ids["obs__z"]
+    assert _row(t, "obs__nose_lhe_pct").kept and _row(t, "obs__nose_lhe_pct").reason == "must-keep"
+    assert not _row(t, "obs__z").kept and "redundant with obs__nose_lhe_pct" in _row(t, "obs__z").reason
+
+
+def test_two_must_keeps_both_kept():
+    a = RNG.normal(size=300)
+    t, _ = _run({"obs__heat_ex_top_ohm": a, "obs__heat_ex_bottom_ohm": a * 2 + 0.001 * RNG.normal(size=300),
+                 "obs__q": a * 5})
+    assert _row(t, "obs__heat_ex_top_ohm").kept and _row(t, "obs__heat_ex_bottom_ohm").kept
+    assert "shares cluster" in _row(t, "obs__heat_ex_top_ohm").reason
+    assert not _row(t, "obs__q").kept
+
+
+def test_one_kept_per_cluster_without_must_keep():
+    a, b = RNG.normal(size=(2, 300))
+    t, ids = _run({"obs__a1": a, "obs__a2": 2 * a, "obs__a3": a ** 3, "obs__b": b})
+    kept = t[t.kept]
+    assert kept.groupby("cluster_id").size().eq(1).all()
+    assert set(kept.cluster_id) == set(ids)
+    assert "representative of cluster" in kept.reason.iloc[0]
+
+
+def test_priority_beats_loading():
+    a = RNG.normal(size=300)
+    pr = pd.DataFrame({"channel": ["obs__a3", "obs__a1"], "rank": [1, 2], "exclude_reason": ["", ""]})
+    t, _ = _run({"obs__a1": a, "obs__a2": 2 * a, "obs__a3": a ** 3}, priority=pr)
+    assert _row(t, "obs__a3").kept and not _row(t, "obs__a1").kept and not _row(t, "obs__a2").kept
+
+
+def test_exclude_reason_drops_singleton():
+    pr = pd.DataFrame({"channel": ["obs__he3_probe_torr"], "rank": [99], "exclude_reason": ["He-3 probe"]})
+    t, _ = _run({"obs__he3_probe_torr": RNG.normal(size=300), "obs__b": RNG.normal(size=300)}, priority=pr)
+    r = _row(t, "obs__he3_probe_torr")
+    assert not r.kept and r.reason == "excluded: He-3 probe"
+    assert _row(t, "obs__b").kept
+
+
+def test_never_keep_channels_dropped():
+    a = RNG.normal(size=300)
+    t, _ = _run({"obs__fridge_t_k": a, "act__rv_cmd_turns": RNG.normal(size=300)})
+    assert not _row(t, "obs__fridge_t_k").kept and "not a DAQ channel" in _row(t, "obs__fridge_t_k").reason
+    assert not _row(t, "act__rv_cmd_turns").kept
+
+
+def test_inserts_and_constants_reported_dropped():
+    t, _ = _run({"obs__b": RNG.normal(size=300)}, constant=["obs__ivc_torr"])
+    for c in D.INSERT_CHANNELS:
+        assert not _row(t, c).kept and _row(t, c).reason.startswith("production insert only")
+        assert _row(t, c).cluster_id == -1
+    assert _row(t, "obs__insert_5_ohm").reason.endswith("known bad channel")
+    assert not _row(t, "obs__ivc_torr").kept and _row(t, "obs__ivc_torr").reason == "constant on fit rows"
+
+
+def test_redundancy_checks_cover_named_pairs():
+    names = ["obs__fridge_1000_torr", "obs__fridge_100_torr", "obs__fridge_t_k", "obs__main_return_1_psi",
+             "obs__main_return_2_psi", "act__rv_cmd_turns", "act__rv_pos_turns", "act__bv_cmd_turns",
+             "act__bv_pos_turns", *D.RESISTORS_BY_HEIGHT]
+    X = pd.DataFrame(RNG.normal(size=(100, len(names))), columns=names)
+    chk = SEL.redundancy_checks(A.spearman_abs(X))
+    assert list(chk.columns) == ["pair", "a", "b", "abs_rho"] and len(chk) == 13
+    assert ("act__rv_cmd_turns", "act__rv_pos_turns") in set(zip(chk.a, chk.b))
+    assert chk.abs_rho.between(0, 1).all()
+
+
+def test_priority_file_loads():
+    pr = SEL.load_priority()
+    assert list(pr.columns) == ["channel", "rank", "exclude_reason"]
+    assert not set(pr.channel) & set(D.MUST_KEEP)
