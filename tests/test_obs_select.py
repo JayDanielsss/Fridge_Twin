@@ -359,3 +359,31 @@ def test_both_fridge_gauges_kept(tmp_path):
     assert sel.loc["obs__fridge_1000_torr", "kept"] and sel.loc["obs__fridge_100_torr", "kept"]
     adr = (out / "adr-0003-draft.md").read_text()
     assert "Decision for Jay" not in adr and "full range" in adr
+
+
+# --- Correlation plots ----------------------------------------------------------------------------
+def test_pc_channel_corr_matches_scores():
+    """corr(channel, PC) from loadings x sqrt(eigenvalue) equals the correlation with the (test-only) scores."""
+    f1, f2 = RNG.normal(size=(2, 800))
+    X = pd.DataFrame({f"c{i}": f1 * (i + 1) + f2 * (3 - i) + RNG.normal(0, 0.5, 800) for i in range(4)})
+    X = (X - X.mean()) / X.std(ddof=0)
+    r = A.pca(X)
+    pc = A.pc_channel_corr(r)
+    scores = X.to_numpy() @ r.loadings.to_numpy()          # computed here only, to check the formula
+    for j in range(2):
+        for c in X.columns:
+            assert np.isclose(pc.loc[c, f"PC{j + 1}"], np.corrcoef(X[c], scores[:, j])[0, 1], atol=1e-9)
+    assert list(pc.columns) == [f"PC{i + 1}" for i in range(r.n95)]
+
+
+def test_signed_corr_keeps_magnitude():
+    a = RNG.normal(size=500)
+    X = pd.DataFrame({"a": a, "neg": -np.exp(a), "b": RNG.normal(size=500)})
+    s = A.signed_corr(X)
+    assert s.loc["a", "neg"] < -0.99 and np.allclose(s.abs(), A.abs_corr(X))
+
+
+def test_cli_writes_correlation_plots(tmp_path):
+    out = _cli(tmp_path)
+    assert (out / "correlation.png").exists() and (out / "pc_correlation.png").exists()
+    assert "correlation.png" in (out / "report.md").read_text()
