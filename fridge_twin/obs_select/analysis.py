@@ -49,3 +49,19 @@ def pca(X: pd.DataFrame, target: float = 0.95) -> PCAResult:
     n95 = int(np.searchsorted(np.cumsum(explained), target - 1e-12) + 1)
     loadings = pd.DataFrame(vt.T, index=X.columns, columns=[f"PC{i + 1}" for i in range(len(s))])
     return PCAResult(explained=explained, loadings=loadings, n95=n95)
+
+
+def signed_corr(X: pd.DataFrame) -> pd.DataFrame:
+    """abs_corr with the sign of Pearson, for plotting."""
+    return np.sign(X.corr()) * abs_corr(X)
+
+
+def pc_channel_corr(r: PCAResult) -> pd.DataFrame:
+    """Correlation of each channel with PC1..PC(n95), from the loadings alone (no scores).
+
+    For z-scored data (ddof=0) the total variance is the number of channels p, PC k has variance
+    explained_k * p, and corr(channel, PC k) = loading * sqrt(explained_k * p).
+    """
+    p = len(r.loadings)
+    k = r.n95
+    return r.loadings.iloc[:, :k] * np.sqrt(r.explained[:k] * p)

@@ -11,13 +11,17 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from scipy.cluster.hierarchy import dendrogram  # noqa: E402
+from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
+from scipy.cluster.hierarchy import dendrogram, leaves_list  # noqa: E402
 
 from ..dataset.card import _md  # noqa: E402
-from .analysis import PCAResult  # noqa: E402
+from .analysis import PCAResult, pc_channel_corr, signed_corr  # noqa: E402
 from .data import MUST_KEEP, FitData  # noqa: E402
 
 SATURATION_TORR = 124.0
+# Diverging: red (negative) <- neutral grey -> blue (positive); reference dataviz palette.
+DIVERGING = LinearSegmentedColormap.from_list("rdgybu", ["#ec4647", "#efefef", "#257de0"])
+INK = "#333333"
 SATURATION_NOTE_PCT = 5.0       # above this share of fit minutes, the report and the ADR say what it means
 MODE_FRACTION = 0.5             # a kept singleton reading one value more than half the time is flagged
 WEAK_CORR = 0.3                 # ... as is one with no partner above this |r|
@@ -93,6 +97,62 @@ def _dendrogram(Z: np.ndarray, labels: list[str], threshold: float, path: Path) 
     plt.close(fig)
 
 
+def _label(c: str) -> str:
+    return c.split("__", 1)[1]
+
+
+def _heat(ax, M: pd.DataFrame, annotate_min: float | None):
+    im = ax.imshow(M.to_numpy(), cmap=DIVERGING, vmin=-1, vmax=1, aspect="auto", interpolation="nearest")
+    ax.set_xticks(range(M.shape[1]), [_label(c) if "__" in c else c for c in M.columns], rotation=90, fontsize=8)
+    ax.set_yticks(range(M.shape[0]), [_label(c) for c in M.index], fontsize=8)
+    musts = {_label(c) for c in MUST_KEEP}
+    for t in [*ax.get_yticklabels(), *ax.get_xticklabels()]:
+        if t.get_text() in musts:
+            t.set_fontweight("bold")
+    # 2 px surface gap between cells
+    ax.set_xticks(np.arange(-0.5, M.shape[1]), minor=True)
+    ax.set_yticks(np.arange(-0.5, M.shape[0]), minor=True)
+    ax.grid(which="minor", color="white", linewidth=1.5)
+    ax.tick_params(which="minor", length=0)
+    ax.tick_params(which="major", length=0, colors=INK)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    if annotate_min is not None:
+        for (i, j), v in np.ndenumerate(M.to_numpy()):
+            if abs(v) >= annotate_min:
+                ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=6.5,
+                        color="white" if abs(v) > 0.75 else INK)
+    return im
+
+
+def _corr_plot(fit: FitData, Z: np.ndarray, clusters: pd.Series, path: Path) -> None:
+    order = [clusters.index[i] for i in leaves_list(Z)] if len(Z) else list(clusters.index)
+    M = signed_corr(fit.X).loc[order, order]
+    n = len(order)
+    fig, ax = plt.subplots(figsize=(0.32 * n + 3, 0.32 * n + 2))
+    im = _heat(ax, M, annotate_min=None)
+    fig.colorbar(im, ax=ax, shrink=0.6, label="signed max(|Pearson|, |Spearman|)")
+    ax.set_title("Channel correlations (train fit minutes; dendrogram order; bold: must-keep)", color=INK)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def _pc_corr_plot(pca: PCAResult, Z: np.ndarray, clusters: pd.Series, path: Path) -> None:
+    order = [clusters.index[i] for i in leaves_list(Z)] if len(Z) else list(clusters.index)
+    M = pc_channel_corr(pca).loc[order]
+    M.columns = [f"{c}\n{pca.explained[i] * 100:.1f}%" for i, c in enumerate(M.columns)]
+    fig, ax = plt.subplots(figsize=(0.55 * M.shape[1] + 4, 0.32 * len(M) + 2))
+    im = _heat(ax, M, annotate_min=0.5)
+    ax.tick_params(axis="x", labelrotation=0)
+    fig.colorbar(im, ax=ax, shrink=0.6, label="corr(channel, PC)")
+    ax.set_title(f"Channel vs principal component ({pca.n95} PCs = 95 % variance; |r| >= 0.5 labelled)\n"
+                 "descriptive only: PCs are never observations", color=INK)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
 def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFrame, threshold: float,
             argv: list[str]) -> str:
     sat = _saturation_pct(fit)
@@ -146,7 +206,8 @@ def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFr
         "",
         "- `fridge_twin/obs_select/priority.csv` (rank within a cluster, and `exclude_reason`) is an initial "
         "proposal **to review**: edit it and rerun.",
-        "- Full table: `selection.csv`; loadings: `loadings.csv`; plots: `scree.png`, `dendrogram.png`.",
+        "- Full table: `selection.csv`; loadings: `loadings.csv`; plots: `scree.png`, `dendrogram.png`, "
+        "`correlation.png` (channel x channel), `pc_correlation.png` (channel x PC).",
         "",
     ]
     return "\n".join(lines)
@@ -199,12 +260,15 @@ def write_outputs(out: Path, fit: FitData, corr: pd.DataFrame, Z: np.ndarray, cl
     out.mkdir(parents=True, exist_ok=True)
     p = {k: out / v for k, v in dict(
         selection="selection.csv", loadings="loadings.csv", checks="redundancy_checks.csv",
-        scree="scree.png", dendrogram="dendrogram.png", report="report.md", adr="adr-0003-draft.md").items()}
+        scree="scree.png", dendrogram="dendrogram.png", correlation="correlation.png",
+        pc_correlation="pc_correlation.png", report="report.md", adr="adr-0003-draft.md").items()}
     table.to_csv(p["selection"], index=False, float_format="%.4f")
     pca.loadings.iloc[:, :pca.n95].rename_axis("channel").to_csv(p["loadings"], float_format="%.4f")
     checks.to_csv(p["checks"], index=False, float_format="%.4f")
     _scree(pca, p["scree"])
     _dendrogram(Z, list(clusters.index), threshold, p["dendrogram"])
+    _corr_plot(fit, Z, clusters, p["correlation"])
+    _pc_corr_plot(pca, Z, clusters, p["pc_correlation"])
     p["report"].write_text(_report(fit, pca, table, checks, threshold, argv))
     p["adr"].write_text(_adr(table, pca, threshold, fit))
     return p
