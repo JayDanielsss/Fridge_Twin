@@ -36,6 +36,7 @@ import pandas as pd
 
 from .adapter import FRIDGE_100_SWITCH_TORR
 from .vapour import its90_t
+from ..util import equal_runs as _runs
 
 
 @dataclass
@@ -63,16 +64,6 @@ class SetpointParams:
 def fridge_pressure(p1000: pd.Series, p100: pd.Series) -> pd.Series:
     """Fridge/100 below `FRIDGE_100_SWITCH_TORR`, else Fridge/1000."""
     return p100.where(p100 < FRIDGE_100_SWITCH_TORR, p1000)
-
-
-def _runs(values: np.ndarray) -> list[tuple[int, int, object]]:
-    """(start, stop, value) for runs of equal values; stop exclusive."""
-    out, s = [], 0
-    for i in range(1, len(values) + 1):
-        if i == len(values) or values[i] != values[s]:
-            out.append((s, i, values[s]))
-            s = i
-    return out
 
 
 def gvb_mode(gvb: pd.Series, p: SetpointParams) -> np.ndarray:

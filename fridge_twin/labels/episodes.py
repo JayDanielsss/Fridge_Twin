@@ -33,9 +33,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .detect import bridge, runs
-
-MIN = pd.Timedelta(minutes=1)
+from ..util import CENTRAL, MIN, runs
+from .detect import bridge
 QUENCHES_CSV = Path(__file__).with_name("quenches.csv")
 EPISODE_COLUMNS = ["episode_id", "load", "start", "end", "duration_h", "episode_type", "n_fills", "fill_ids",
                    "boiloff_ids", "over_max_reason"]
@@ -57,7 +56,7 @@ class EpisodeParams:
 
 def load_quenches(path: Path = QUENCHES_CSV) -> pd.DataFrame:
     q = pd.read_csv(path)
-    q["time_central"] = pd.to_datetime(q.time_central).dt.tz_localize("America/Chicago")
+    q["time_central"] = pd.to_datetime(q.time_central).dt.tz_localize(CENTRAL)
     return q
 
 

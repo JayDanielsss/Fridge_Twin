@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..util import short_name
 from .analysis import PCAResult
 from .data import INSERT_CHANNELS, MUST_KEEP, RESISTORS_BY_HEIGHT, FitData, never_keep_reason
 
@@ -21,10 +22,6 @@ NAMED_CHECKS: list[tuple[str, str, str]] = [
     ("Run Valve vs RV Pot", "act__rv_cmd_turns", "act__rv_pos_turns"),
     ("Bypass Valve vs BV Pot", "act__bv_cmd_turns", "act__bv_pos_turns"),
 ]
-
-
-def _short(c: str) -> str:
-    return c.split("__", 1)[1]
 
 
 def load_priority(path: Path | None = None) -> pd.DataFrame:
@@ -89,7 +86,7 @@ def select(fit: FitData, corr: pd.DataFrame, clusters: pd.Series, pca: PCAResult
 def redundancy_checks(corr: pd.DataFrame) -> pd.DataFrame:
     pairs = list(NAMED_CHECKS)
     for a, b in zip(RESISTORS_BY_HEIGHT, RESISTORS_BY_HEIGHT[1:]):
-        pairs.append((f"{_short(a)} vs {_short(b)} (neighbouring resistors)", a, b))
+        pairs.append((f"{short_name(a)} vs {short_name(b)} (neighbouring resistors)", a, b))
     out = []
     for name, a, b in pairs:
         r = float(corr.loc[a, b]) if a in corr.index and b in corr.index else np.nan

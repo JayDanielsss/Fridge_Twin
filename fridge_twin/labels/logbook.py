@@ -35,7 +35,7 @@ import re
 import numpy as np
 import pandas as pd
 
-CENTRAL = "America/Chicago"
+from ..util import CENTRAL
 FILL_RE = re.compile(r"\b(?:re)?fill(?:ed|ing|s)?\b|\btop(?:ped)?[- ]?ups?\b", re.I)
 FRIDGE_RE = re.compile(r"fridge|\bnose\b|heat[- ]?ex|run valve|bypass valve|fill(?:ing)? procedure|\bhx\b", re.I)
 OTHER_RE = re.compile(r"magnet|purifier|shield|\bln2\b|dewar|liq ?[ab]\b|\blisa\b|liquefier|liquifier|"

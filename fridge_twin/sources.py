@@ -20,7 +20,7 @@ from pathlib import Path
 import pandas as pd
 import pyarrow.parquet as pq
 
-CENTRAL = "America/Chicago"
+from .util import CENTRAL  # noqa: F401  (re-exported: callers use S.CENTRAL)
 DEFAULT_DATA_ROOT = Path(__file__).resolve().parents[1].parent / "Data_Analaysis"
 
 # store channel id -> short column name used throughout fridge_twin

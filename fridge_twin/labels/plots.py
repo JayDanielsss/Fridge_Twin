@@ -28,7 +28,7 @@ import pandas as pd  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
 from .. import sources as S  # noqa: E402
-from .detect import runs  # noqa: E402
+from ..util import runs  # noqa: E402
 
 TZ = S.CENTRAL
 INK, INK2, INK3 = "#191919", "#666666", "#9c9c9c"

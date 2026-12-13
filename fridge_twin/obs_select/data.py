@@ -21,7 +21,7 @@ MUST_KEEP: tuple[str, ...] = (
     "act__gvb_pos_turns",
 )
 
-INSERT_CHANNELS: tuple[str, ...] = tuple(f"obs__insert_{i}_ohm" for i in range(1, 9))
+from ..dataset.adapter import INSERT_CHANNELS  # noqa: E402  (re-exported)
 
 # Fitted so the redundancy checks can see them, never kept. Derived (`der__`) columns are never kept either.
 DERIVED_PREFIX = "der__"

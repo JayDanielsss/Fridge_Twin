@@ -15,7 +15,7 @@ from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 from scipy.cluster.hierarchy import dendrogram, leaves_list  # noqa: E402
 
 from ..dataset.adapter import FRIDGE_100_SATURATION_TORR as SAT  # noqa: E402
-from ..dataset.card import _md  # noqa: E402
+from ..util import md_table, short_name  # noqa: E402
 from .analysis import PCAResult, pc_channel_corr, signed_corr  # noqa: E402
 from .data import MUST_KEEP, FitData  # noqa: E402
 
@@ -81,10 +81,10 @@ def _scree(pca: PCAResult, path: Path) -> None:
 def _dendrogram(Z: np.ndarray, labels: list[str], threshold: float, path: Path) -> None:
     fig, ax = plt.subplots(figsize=(8, max(4.0, 0.28 * len(labels))))
     if len(Z):
-        dendrogram(Z, labels=[c.split("__", 1)[1] for c in labels], orientation="right", ax=ax,
+        dendrogram(Z, labels=[short_name(c) for c in labels], orientation="right", ax=ax,
                    color_threshold=1 - threshold, above_threshold_color="#999999")
         ax.axvline(1 - threshold, color="#E45756", ls="--", lw=1)
-        musts = {c.split("__", 1)[1] for c in MUST_KEEP}
+        musts = {short_name(c) for c in MUST_KEEP}
         for t in ax.get_yticklabels():
             if t.get_text() in musts:
                 t.set_fontweight("bold")
@@ -94,15 +94,11 @@ def _dendrogram(Z: np.ndarray, labels: list[str], threshold: float, path: Path) 
     plt.close(fig)
 
 
-def _label(c: str) -> str:
-    return c.split("__", 1)[1]
-
-
 def _heat(ax, M: pd.DataFrame, annotate_min: float | None):
     im = ax.imshow(M.to_numpy(), cmap=DIVERGING, vmin=-1, vmax=1, aspect="auto", interpolation="nearest")
-    ax.set_xticks(range(M.shape[1]), [_label(c) if "__" in c else c for c in M.columns], rotation=90, fontsize=8)
-    ax.set_yticks(range(M.shape[0]), [_label(c) for c in M.index], fontsize=8)
-    musts = {_label(c) for c in MUST_KEEP}
+    ax.set_xticks(range(M.shape[1]), [short_name(c) for c in M.columns], rotation=90, fontsize=8)
+    ax.set_yticks(range(M.shape[0]), [short_name(c) for c in M.index], fontsize=8)
+    musts = {short_name(c) for c in MUST_KEEP}
     for t in [*ax.get_yticklabels(), *ax.get_xticklabels()]:
         if t.get_text() in musts:
             t.set_fontweight("bold")
@@ -186,19 +182,19 @@ def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFr
         "",
         "## Named redundancy checks",
         "",
-        _md(chk),
+        md_table(chk),
         f"## Clusters with more than one channel (cut at |r| >= {threshold})",
         "",
-        _md(multi[["cluster_id", "channel", "kept", "reason"]].sort_values(["cluster_id", "channel"]).reset_index(drop=True)) if len(multi) else "None.\n",
+        md_table(multi[["cluster_id", "channel", "kept", "reason"]].sort_values(["cluster_id", "channel"]).reset_index(drop=True)) if len(multi) else "None.\n",
         f"## Kept ({len(kept)})",
         "",
-        _md(kept[["channel", "cluster_id", "reason"]].reset_index(drop=True)),
+        md_table(kept[["channel", "cluster_id", "reason"]].reset_index(drop=True)),
         "## Low-information channels (to review)",
         "",
         f"Kept singletons that read one value in more than {MODE_FRACTION:.0%} of fit minutes or have no partner "
         f"above |r| = {WEAK_CORR}: possibly stuck or dead gauges. Exclude them in `priority.csv` if so.",
         "",
-        _md(low) if len(low) else "None.\n",
+        md_table(low) if len(low) else "None.\n",
         "## Review",
         "",
         "- `fridge_twin/obs_select/priority.csv` (rank within a cluster, and `exclude_reason`) is an initial "

@@ -17,7 +17,9 @@ from matplotlib.patches import Patch  # noqa: E402
 
 from .adapter import FRIDGE_100_SATURATION_TORR, FRIDGE_100_SWITCH_TORR  # noqa: E402
 from .minute_labels import MODES, STALE_MIN_MINUTES  # noqa: E402
+from .setpoint import fridge_pressure  # noqa: E402
 from .vapour import SCALE_MIN  # noqa: E402
+from ..util import md_table, true_runs  # noqa: E402
 
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 MODE_COLORS = {"pid": "#257de0", "manual": "#f47230", "unknown": "#9c9c9c"}
@@ -59,14 +61,6 @@ NOSE_PROBE = [
     "**Unverifiable**: L06 Jun 6 20:00 - Jun 9 22:00 reads ~100 % almost throughout; the calibration insert "
     "has no Cernox to cross-check it.",
 ]
-
-
-def _md(df: pd.DataFrame) -> str:
-    df = df.reset_index() if df.index.name or not isinstance(df.index, pd.RangeIndex) else df
-    head = "| " + " | ".join(map(str, df.columns)) + " |"
-    sep = "|" + "---|" * len(df.columns)
-    rows = ["| " + " | ".join("" if pd.isna(v) else str(v) for v in r) + " |" for r in df.itertuples(index=False)]
-    return "\n".join([head, sep, *rows]) + "\n"
 
 
 def _per_load(d: pd.DataFrame) -> pd.DataFrame:
@@ -125,7 +119,7 @@ def _rag_status(asked: pd.DataFrame | None) -> list[str]:
         return []
     t = asked.assign(answer=[f"cached {a}" if a else "not yet consulted (run --ask-rag)" for a in asked.asked_at])
     return ["\nLogbook RAG questions behind this section and the set-point notes:\n",
-            _md(t[["case_id", "answer"]])]
+            md_table(t[["case_id", "answer"]])]
 
 
 def _label_params(label_params: dict | None) -> list[str]:
@@ -164,16 +158,16 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "Split (fixed, never by time): **train** = L06 + L07, **test** = L08. Filter with `lbl__mode` and "
         "`lbl__episode_id`. Column groups: `act__` actions, `ctx__` replayed context, `der__` derived (never an observation), `obs__` candidate "
         "observations, `phys__` physics observables (not agent observations in phase 1), `lbl__` labels.\n",
-        "## Loads\n", _md(loads),
-        "## Counts per split\n", _md(split_counts),
+        "## Loads\n", md_table(loads),
+        "## Counts per split\n", md_table(split_counts),
         "Minutes per `lbl__mode` (first match wins: `excluded` = quench, atmosphere or data-gap window; then "
-        "boiloff, production, pump_off, no_data, hold):\n", _md(mode_minutes(d)),
+        "boiloff, production, pump_off, no_data, hold):\n", md_table(mode_minutes(d)),
         "Small samples: cold fills and boil-off intervals are rare; Cernox (target temperature) exists only "
         "with the production insert, so L07 is the only training load with it.\n",
         "## How often each label fires\n",
         "Minutes and events (distinct ids, or separate runs of a flag) per split. A label that fires only in test "
         "(`test_only`) cannot be checked on train; see ADR-0005 for the nose-probe flags.\n",
-        _md(label_counts(d)),
+        md_table(label_counts(d)),
         "## Known bad and special channels\n", *[f"- {s}" for s in KNOWN_ISSUES], "",
         "## Nose level probe\n",
         "A rough level indicator between 0 and 100 %, and only with liquid in the fridge (checked against the "
@@ -194,14 +188,14 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "backward fill, so it depends on pressure after t. `ctx__temp_setpoint_k`, `ctx__temp_setpoint_conf` and "
         "`act__gvb_p_setpoint_torr` are labels for analysis: do not feed them to a twin or a policy as "
         "observations or replayed context (#5).\n",
-        "Share of minutes by confidence (%):\n", _md(conf),
-        "Segments:\n", _md(seg_summary),
+        "Share of minutes by confidence (%):\n", md_table(conf),
+        "Segments:\n", md_table(seg_summary),
         f"`SetpointParams`: `{params.as_dict()}`\n",
         *_label_params(label_params),
         "## Missing data\n",
         "Missing-data rate (% of load minutes) per column. Derived and label columns are NaN by design "
         "outside their intervals.\n",
-        _md(_missing(d, columns)),
+        md_table(_missing(d, columns)),
     ]
     path = out / "data_card.md"
     path.write_text("\n".join(lines))
@@ -209,11 +203,7 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
 
 
 def _bands(ax, idx, mask, color, alpha):
-    m = np.asarray(mask, bool)
-    if not m.any():
-        return
-    edges = np.flatnonzero(np.diff(np.r_[0, m.astype(int), 0]))
-    for a, b in zip(edges[::2], edges[1::2]):
+    for a, b in true_runs(mask):
         ax.axvspan(idx[a], idx[b - 1], color=color, alpha=alpha, lw=0)
 
 
@@ -228,7 +218,7 @@ def write_plots(frames: dict[str, pd.DataFrame], out: Path) -> list[Path]:
         for mode, color in MODE_COLORS.items():
             _bands(ax1, idx, g.act__gvb_mode.eq(mode), color, 0.08)
         _bands(ax1, idx, g.phys__te_measurement, TE_COLOR, 0.25)
-        p = g.obs__fridge_100_torr.where(g.obs__fridge_100_torr < FRIDGE_100_SWITCH_TORR, g.obs__fridge_1000_torr)
+        p = fridge_pressure(g.obs__fridge_1000_torr, g.obs__fridge_100_torr)
         ax1.plot(idx, p, color=INK2, lw=0.6, label="fridge pressure")
         ax1.plot(idx, g.act__gvb_p_setpoint_torr, color=MODE_COLORS["pid"], lw=1.8, label="inferred PID set point")
         ax1.set_yscale("log")

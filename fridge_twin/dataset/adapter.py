@@ -1,7 +1,7 @@
 """Data-source adapter for the episode dataset.
 
 The dataset builder only talks to a `Source`: a channel catalogue (`ChannelSpec`) plus loaders for the
-raw 1-minute frame of a load and the context tables. `SpinQuest2024` reads the sibling Data_Analaysis
+raw 1-minute frame of a load, the context tables and the #1 labels. `SpinQuest2024` reads the sibling Data_Analaysis
 store (read-only). A second facility (the UVA test loop) gets its own `Source` with the same columns.
 """
 
@@ -82,7 +82,8 @@ RAW_CHANNELS: list[ChannelSpec] = [
 ]
 
 # sensors that exist only on the production insert: NaN when the calibration insert is in
-PRODUCTION_INSERT_ONLY = ["phys__cernox7_k", "phys__cernox8_k", *[f"obs__insert_{i}_ohm" for i in range(1, 9)]]
+INSERT_CHANNELS: tuple[str, ...] = tuple(f"obs__insert_{i}_ohm" for i in range(1, 9))
+PRODUCTION_INSERT_ONLY = ["phys__cernox7_k", "phys__cernox8_k", *INSERT_CHANNELS]
 
 
 # The span te_periods.csv was checked over against the logbook RAG: L06 start to L08 end
@@ -103,13 +104,19 @@ class Source(Protocol):
     def separator_setpoints(self) -> pd.Series: ...
     def magnet_fills(self) -> pd.DataFrame: ...
     def te_periods(self) -> pd.DataFrame: ...
+    def labels(self, ids: list[str]): ...                        # #1 labels (labels.pipeline.Labels) for loads
 
 
 class SpinQuest2024:
     """The 2024 SpinQuest fridge, from the sibling Data_Analaysis store."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, cache_dir: Path | None = None):
         self.root = root
+        self.cache_dir = cache_dir   # logbook export cache for the labels
+
+    def labels(self, ids: list[str]):
+        from ..labels.pipeline import build
+        return build(self.root, loads=list(ids), cache_dir=self.cache_dir)
 
     def loads(self, ids: list[str]) -> pd.DataFrame:
         ld = S.target_loads(self.root, list(ids))

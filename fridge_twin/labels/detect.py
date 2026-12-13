@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-MIN = pd.Timedelta(minutes=1)
+from ..util import MIN, runs  # noqa: F401  (runs re-exported for callers of detect)
 
 
 @dataclass(frozen=True)
@@ -90,17 +90,6 @@ BOILOFF_COLUMNS = ["start", "end", "duration_h", "nose_dry_start", "nose_dry_end
 
 
 # --------------------------------------------------------------------------- run helpers
-
-def runs(mask: pd.Series) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
-    """(first, last) timestamps of each run of True."""
-    m = mask.fillna(False).astype(bool).to_numpy()
-    if not m.any():
-        return []
-    d = np.diff(np.r_[0, m.astype(int), 0])
-    starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1
-    idx = mask.index
-    return [(idx[a], idx[b]) for a, b in zip(starts, ends)]
-
 
 def bridge(intervals, gap_min: int):
     """Merge intervals whose gap is at most `gap_min` minutes."""

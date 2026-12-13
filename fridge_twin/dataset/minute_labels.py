@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from ..labels.detect import Params
+from ..util import in_intervals, run_lengths
 
 MODES = ("hold", "production", "boiloff", "pump_off", "excluded", "no_data")
 EXCLUDED_REASONS = ("quench", "atm_window", "data_gap")
@@ -41,7 +42,7 @@ def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str], overlap_ok
             ids = df.iloc[[k, k + 1], 0].tolist()
             raise ValueError(f"intervals {ids[0]} and {ids[1]} overlap (closed intervals must not share a minute)")
     for r in df.itertuples(index=False):
-        sel = (out.index >= r.start) & (out.index <= r.end)
+        sel = in_intervals(out.index, [r.start], [r.end])
         for src, dst in cols.items():
             out.loc[sel, dst] = getattr(r, src)
 
@@ -62,9 +63,8 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
     out["lbl__fill_lhe_drawn_l"] = out["lbl__fill_lhe_drawn_l"].astype(float)
 
     p = pump.reindex(index).fillna("no data")
-    excluded = np.zeros(len(index), bool)
-    for r in lab.exclusions[lab.exclusions.reason.isin(EXCLUDED_REASONS)].itertuples():
-        excluded |= (index >= r.start) & (index <= r.end)
+    ex = lab.exclusions[lab.exclusions.reason.isin(EXCLUDED_REASONS)]
+    excluded = in_intervals(index, ex.start, ex.end)
     out["lbl__mode"] = np.select(
         [excluded, out.lbl__boiloff_id.notna(), p.eq("boosters"), p.eq("off"), p.eq("no data")],
         ["excluded", "boiloff", "production", "pump_off", "no_data"], default="hold")
@@ -79,8 +79,7 @@ def nose_stale(nose: pd.Series, min_minutes: int = STALE_MIN_MINUTES) -> pd.Seri
     See `STALE_MIN_MINUTES` and ADR-0005."""
     v = nose.to_numpy(float)
     change = np.r_[True, ~(np.abs(v[1:] - v[:-1]) <= 1e-6)]   # NaN counts as a change; tolerate float noise
-    run_id = np.cumsum(change)
-    length = pd.Series(run_id).map(pd.Series(run_id).value_counts()).to_numpy()
+    length = run_lengths(change)
     stale = (length >= min_minutes) & (v > 0) & (v < 100)
     return pd.Series(stale, index=nose.index)
 

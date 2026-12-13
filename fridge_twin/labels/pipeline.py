@@ -10,12 +10,12 @@ import numpy as np
 import pandas as pd
 
 from .. import sources as S
-from .detect import Detection, Params, bridge, detect, runs
+from ..util import MIN, runs
+from .detect import Detection, Params, bridge, detect
 from .episodes import EpisodeParams, cut_episodes, load_quenches
 from .lhe import LheParams, operator_draw
 from .logbook import extract_mentions, match_mentions, plain
 
-MIN = pd.Timedelta(minutes=1)
 DEFAULT_LOADS = ("L06", "L07", "L08")
 FRAME_PAD_H = 12               # minutes read either side of the loads, so events at a load's edge are whole
 BOILOFF_LOG_BEFORE_H = 6       # logbook entries this long before a boil-off interval may describe it ...

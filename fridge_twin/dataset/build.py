@@ -8,8 +8,9 @@ import numpy as np
 import pandas as pd
 
 from ..labels.detect import Params
-from ..labels.pipeline import Labels, build as build_labels
+from ..labels.pipeline import Labels
 from ..labels.rag import RagCache
+from ..util import in_intervals
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
 from .minute_labels import STALE_MIN_MINUTES, minute_labels, nose_fault, nose_stale
@@ -58,13 +59,6 @@ def columns_table() -> pd.DataFrame:
                               description=c.description) for c in RAW_CHANNELS + DERIVED])
 
 
-def _in_intervals(index: pd.DatetimeIndex, df: pd.DataFrame) -> np.ndarray:
-    hit = np.zeros(len(index), bool)
-    for r in df.itertuples():
-        hit |= (index >= r.start) & (index <= r.end)
-    return hit
-
-
 def split_of(load_id: str) -> str:
     return next(k for k, v in SPLITS.items() if load_id in v)
 
@@ -83,13 +77,14 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
     f["act__sep_setpoint_slm"] = src.separator_setpoints().reindex(idx)
     f["ctx__pump_state"] = pump
     f["ctx__gate_valve_open"] = pump.eq("boosters")
-    f["ctx__magnet_fill"] = _in_intervals(idx, src.magnet_fills())
+    mf = src.magnet_fills()
+    f["ctx__magnet_fill"] = in_intervals(idx, mf.start, mf.end)
     f["ctx__load"], f["ctx__insert"], f["ctx__top_cup"] = load.load_id, load.insert, load.top_cup
     te = src.te_periods()
-    f["phys__te_measurement"] = _in_intervals(idx, te)
+    f["phys__te_measurement"] = in_intervals(idx, te.start, te.end)
     f["phys__te_confidence"] = pd.Series(None, idx, dtype=object)
     for r in te.itertuples():
-        f.loc[(idx >= r.start) & (idx <= r.end), "phys__te_confidence"] = r.confidence
+        f.loc[in_intervals(idx, [r.start], [r.end]), "phys__te_confidence"] = r.confidence
     f["lbl__split"] = split_of(load.load_id)
     f = pd.concat([f, lbl], axis=1)
     f["lbl__nose_level_stale"] = nose_stale(f.obs__nose_lhe_pct)
@@ -101,9 +96,9 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
 def build_dataset(root: Path, loads, out: Path, cache_dir: Path | None = None,
                   sp: SetpointParams = SetpointParams(), source: Source | None = None,
                   argv: list[str] | None = None) -> dict[str, Path]:
-    src = source or SpinQuest2024(root)
+    src = source or SpinQuest2024(root, cache_dir)
     loads = list(loads)
-    lab = build_labels(root, loads=loads, cache_dir=cache_dir)
+    lab = src.labels(loads)
     frames, segs = {}, []
     for _, ld in src.loads(loads).iterrows():
         f, s = build_load(src, ld, lab, sp)

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-MIN = pd.Timedelta(minutes=1)
+from ..util import MIN, in_intervals
 
 
 @dataclass(frozen=True)
@@ -53,12 +53,9 @@ class DrawEstimate:
 
 def _blocked(index: pd.DatetimeIndex, magnet_fills: pd.DataFrame | None, margin: pd.Timedelta,
              extra: list[tuple] = ()) -> np.ndarray:
-    mask = np.zeros(len(index), dtype=bool)
+    mask = in_intervals(index, [s for s, _ in extra], [e for _, e in extra])
     if magnet_fills is not None:
-        for s, e in zip(magnet_fills.start, magnet_fills.end):
-            mask |= (index >= s - margin) & (index <= e + margin)
-    for s, e in extra:
-        mask |= (index >= s) & (index <= e)
+        mask |= in_intervals(index, magnet_fills.start, magnet_fills.end, margin)
     return mask
 
 
