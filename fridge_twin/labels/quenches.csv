@@ -1,0 +1,12 @@
+time_central,kind,source,note
+2024-06-13 17:28,hard,ELOG #1190; ECL #5565,beam-induced at 3.18E12; ~40 L magnet level drop
+2024-06-21 03:00,soft,ECL #5731,"'magnet current was going down automatically, looks like a soft quench'; beam to NM4 not stopped"
+2024-06-26 01:15,soft,ELOG #1227; ECL #5856,1:15:44
+2024-06-26 03:52,soft,ECL #5859,
+2024-06-27 00:31,soft,ECL #5875; ECL #5876,00:31:51
+2024-06-27 03:33,soft,ECL #5879; ECL #5880,03:33:04
+2024-06-27 05:39,soft,ECL #5884,05:39:04
+2024-06-27 16:27,soft,ELOG #1226; ECL #5894,16:27:36
+2024-06-27 20:14,soft,ECL #5913,'08:14pm'
+2024-06-29 14:41,hard,ECL #5956,semi-hard at 1.9E12 (14:41:38); IVC trip
+2024-07-03 18:28,soft,ECL #6111,magnet power supply overheated; ramped up again 22:00

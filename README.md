@@ -3,3 +3,31 @@ The observation space is the pressure sensors, tempterature sensors, level senso
 
 This project will be broken up into phases. 
 The first phase is to make a surrogate for filling the fridge. 
+
+## Setup
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m pytest
+```
+
+The tools read the sibling `../Data_Analaysis` project (1-minute store, timeline, studies, logbooks) read-only.
+Point elsewhere with `--data-root` or `FRIDGE_TWIN_DATA`.
+
+## Fill labels (phase 1, issue #1)
+
+```bash
+.venv/bin/python -m fridge_twin.labels                 # loads L06-L08 -> outputs/labels/
+.venv/bin/python -m fridge_twin.labels --ask-rag       # also ask the ELOG RAG about ambiguous cases (cached)
+.venv/bin/python -m fridge_twin.labels --plots         # also write review plots -> outputs/labels/plots/
+.venv/bin/python -m fridge_twin.labels --plots-only F047 B04   # redraw just these close-ups
+```
+
+Writes `fills.csv`, `non_fills.csv`, `boiloff.csv`, `episodes.csv`, `exclusions.csv`, `logbook_mentions.csv`,
+`needs_confirmation.csv` and `report.md` (counts per load and type, checks, method). Quench times used to cut
+episodes are in `fridge_twin/labels/quenches.csv`.
+
+The review plots (`plots/index.md`) show one 24 h plot per day and one close-up per fill, boil-off interval,
+non-fill opening and unmatched logbook mention, with the logbook lines printed under each close-up. Record
+verdicts in `plots/review.csv`; regenerating keeps them.

@@ -1,0 +1,162 @@
+"""Cut training episodes from the hold-mode / boil-off-cooling time inside each target load.
+
+Excluded (each listed with its reason, clipped to the load):
+    production       boosters on (production mode; phase 2)
+    pump_stack_off   pump stack off (e.g. the LCW shutdowns Jun 18 and Jun 20)
+    no_pump_data     pump-stack state unknown
+    atm_window       fridge at >= 1 atm (Fridge/1000 >= `atm_torr`; load/unload, R08)
+    quench           a magnet quench, from `quenches.csv`, for `soft_quench_h` / `hard_quench_h`
+    data_gap         valve or nose reading missing for >= `gap_min` minutes
+    no_fill          an allowed stretch with no fill in it (an episode must contain a fill)
+    fragment         an allowed stretch shorter than `min_episode_h`
+
+The allowed stretches left over are split into episodes of about `min_episode_h`..`max_episode_h`,
+always at the end of a fill, so each episode starts with a full nose and contains the level falling,
+the decision to fill and the fill. A piece left without a fill is merged back into the one before.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .detect import bridge, runs
+
+MIN = pd.Timedelta(minutes=1)
+QUENCHES_CSV = Path(__file__).with_name("quenches.csv")
+EPISODE_COLUMNS = ["episode_id", "load", "start", "end", "duration_h", "mode", "n_fills", "fill_ids",
+                   "boiloff_ids"]
+EXCLUSION_COLUMNS = ["load", "start", "end", "duration_h", "reason", "detail"]
+
+
+@dataclass(frozen=True)
+class EpisodeParams:
+    min_episode_h: float = 12.0
+    max_episode_h: float = 24.0
+    min_stretch_h: float = 2.0
+    atm_torr: float = 730.0
+    soft_quench_h: float = 2.0
+    hard_quench_h: float = 6.0
+    gap_min: int = 10
+    merge_min: int = 5
+
+
+def load_quenches(path: Path = QUENCHES_CSV) -> pd.DataFrame:
+    q = pd.read_csv(path)
+    q["time_central"] = pd.to_datetime(q.time_central).dt.tz_localize("America/Chicago")
+    return q
+
+
+def split_stretch(start, end, fill_ends, p: EpisodeParams) -> list[tuple]:
+    """Split [start, end] at fill ends into pieces of min..max hours (see module doc)."""
+    ends = sorted(t for t in fill_ends if start < t < end)
+    lo_h, hi_h = pd.Timedelta(hours=p.min_episode_h), pd.Timedelta(hours=p.max_episode_h)
+    pieces, cur = [], start
+    while end - cur > hi_h:
+        window = [t for t in ends if cur + lo_h <= t <= cur + hi_h]
+        keeps_fill = [t for t in window if any(u > t for u in ends)]   # leave a fill for the rest
+        later = [t for t in ends if t > cur + hi_h]
+        if keeps_fill:
+            cut = keeps_fill[-1]
+        elif window:
+            cut = window[-1]
+        elif later:
+            cut = later[0]
+        else:
+            break
+        pieces.append((cur, cut))
+        cur = cut
+    pieces.append((cur, end))
+    # a piece with no fill ending inside it is merged into the piece before
+    merged: list[tuple] = []
+    for a, b in pieces:
+        has_fill = any(a < t <= b for t in ends)
+        if merged and not has_fill:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _hours(a, b) -> float:
+    return round(((b - a) / MIN + 1) / 60, 2)
+
+
+def _reason_masks(f: pd.DataFrame, load_start, load_end, quenches: pd.DataFrame, p: EpisodeParams):
+    pump = f["pump"].fillna("no data")
+    masks = {
+        "production": (pump == "boosters", "boosters on"),
+        "pump_stack_off": (pump == "off", "pump stack off"),
+        "no_pump_data": (pump == "no data", "pump-stack state unknown"),
+        "atm_window": (f["p_fridge"] >= p.atm_torr, f"Fridge/1000 >= {p.atm_torr:.0f} Torr"),
+    }
+    q = pd.Series(False, index=f.index)
+    q_detail = []
+    for _, r in quenches.iterrows():
+        hours = p.hard_quench_h if r.kind == "hard" else p.soft_quench_h
+        a, b = r.time_central, r.time_central + pd.Timedelta(hours=hours) - MIN
+        if b >= load_start and a <= load_end:
+            q.loc[a:b] = True
+            q_detail.append(f"{r.kind} quench {a:%m-%d %H:%M} ({r.source}), +{hours:g} h")
+    masks["quench"] = (q, "; ".join(q_detail))
+    missing = f["rv"].isna() | f["nose"].isna()
+    gap = pd.Series(False, index=f.index)
+    for a, b in runs(missing):
+        if (b - a) / MIN + 1 >= p.gap_min:
+            gap.loc[a:b] = True
+    masks["data_gap"] = (gap, f"valve or nose reading missing >= {p.gap_min} min")
+    return masks
+
+
+def cut_episodes(f: pd.DataFrame, loads: pd.DataFrame, fills: pd.DataFrame, boiloff: pd.DataFrame,
+                 quenches: pd.DataFrame, p: EpisodeParams = EpisodeParams()):
+    """Return (episodes, exclusions). `fills` needs fill_id, start, end, mode; only hold fills count."""
+    ep_rows, ex_rows = [], []
+    hold_fills = fills[fills["mode"] == "hold"] if len(fills) else fills
+    n = 0
+    for _, ld in loads.iterrows():
+        lf = f.loc[ld.start:ld.end]
+        excluded = pd.Series(False, index=lf.index)
+        for reason, (mask, detail) in _reason_masks(lf, ld.start, ld.end, quenches, p).items():
+            mask = mask.reindex(lf.index, fill_value=False)
+            excluded |= mask
+            for a, b in bridge(runs(mask), p.merge_min):
+                ex_rows.append(dict(load=ld.load_id, start=a, end=b, duration_h=_hours(a, b),
+                                    reason=reason, detail=_detail(reason, detail, a)))
+        for a, b in runs(~excluded):
+            in_stretch = hold_fills[(hold_fills.start >= a) & (hold_fills.end <= b)]
+            if (b - a) < pd.Timedelta(hours=p.min_stretch_h):
+                if len(in_stretch) or (b - a) >= 30 * MIN:
+                    ex_rows.append(dict(load=ld.load_id, start=a, end=b, duration_h=_hours(a, b),
+                                        reason="fragment",
+                                        detail=f"allowed stretch shorter than {p.min_stretch_h:g} h"
+                                               + (f" (fills {', '.join(in_stretch.fill_id)})" if len(in_stretch) else "")))
+                continue
+            if in_stretch.empty:
+                ex_rows.append(dict(load=ld.load_id, start=a, end=b, duration_h=_hours(a, b),
+                                    reason="no_fill", detail="allowed stretch with no hold-mode fill"))
+                continue
+            for s, e in split_stretch(a, b, list(in_stretch.end), p):
+                these = in_stretch[(in_stretch.start >= s) & (in_stretch.start < e)]
+                bos = boiloff[(boiloff.start <= e) & (boiloff.end >= s)] if len(boiloff) else boiloff
+                n += 1
+                ep_rows.append(dict(episode_id=f"E{n:03d}", load=ld.load_id, start=s, end=e,
+                                    duration_h=_hours(s, e),
+                                    mode="hold+boiloff" if len(bos) else "hold",
+                                    n_fills=len(these), fill_ids=";".join(these.fill_id),
+                                    boiloff_ids=";".join(bos["boiloff_id"]) if "boiloff_id" in bos else ""))
+    ep = pd.DataFrame(ep_rows, columns=EPISODE_COLUMNS)
+    ex = pd.DataFrame(ex_rows, columns=EXCLUSION_COLUMNS)
+    if len(ex):
+        ex = ex.sort_values(["start", "reason"], kind="stable").reset_index(drop=True)
+    return ep, ex
+
+
+def _detail(reason: str, detail: str, start) -> str:
+    if reason != "quench":
+        return detail
+    hits = [d for d in detail.split("; ") if d]
+    return next((d for d in hits if f"{start:%m-%d}" in d), detail)
