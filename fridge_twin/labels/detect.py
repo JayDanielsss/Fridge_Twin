@@ -3,8 +3,9 @@
 Input frame (tz-aware 1-minute index, every minute present):
     rv, bv          measured run / bypass valve positions (turns; RV Pot, BV Pot)
     nose            nose LHe level (%)
-    ap_top, hx_bot, hx_top   fridge resistors (ohm; ~1400 = liquid at that height)
+    ap_top, hx_bot, hx_top   fridge resistors (ohm; higher = colder, highest when liquid covers them)
     sep_flow        separator return flow (slm)
+    p_fridge, p100  fridge pressure, Fridge/1000 and Fridge/100 (Torr), for the bath temperature; p100 optional
     pump            pump-stack state (backing / boosters / off / no data), optional
 
 Rules (thresholds in `Params`):
@@ -15,10 +16,13 @@ Rules (thresholds in `Params`):
    the rest is the continuous production feed.
 4. Each remaining open run (gaps up to `merge_gap_min` bridged) is a candidate. It is a **fill** if
    liquid arrived: the nose rose by `arrival_nose_rise` %, or Heat-Ex Bottom rose by
-   `arrival_hxbot_rise` ohm *and* reached `wet_ohm` (the resistors also move with fridge pressure
+   `arrival_hxbot_rise` ohm *and* read wet (the resistors also move with fridge pressure
    when the GV bypass opens, so a rise alone is not liquid). Otherwise it is a **blip** (<= `blip_max_minutes`) or a **stall**.
 5. A fill starting from a dry nose (<= `dry_nose_pct`) is a **cold fill**, otherwise a **top-up**.
-   Target reached: Heat-Ex Top / Heat-Ex Bottom crossing `wet_ohm` by `settle_min` after the close.
+   Target reached: Heat-Ex Top / Heat-Ex Bottom reading wet by `settle_min` after the close.
+   **Wet**: Heat-Ex Bottom at or above its bath-temperature threshold (`wet.py`: ~1426 ohm at 1.1 K down to
+   ~1253 ohm at 4.1 K, train-only fit); Heat-Ex Top, which has no such table, at or above `wet_ohm`.
+   `wet_ohm` is also Heat-Ex Bottom's threshold for minutes with no bath temperature.
    A top-up reaching Heat-Ex Top is an **overfill** (liquid past Heat-Ex Bottom is only seen when it reaches
    Heat-Ex Top, the next sensor up); a cold fill reaching it is by design.
 6. **Production kick** (excluded from fills for now): in production, with the nose full and the valve
@@ -41,6 +45,7 @@ import numpy as np
 import pandas as pd
 
 from ..util import MIN, runs  # noqa: F401  (runs re-exported for callers of detect)
+from .wet import bath_t, hx_bot_threshold
 
 
 @dataclass(frozen=True)
@@ -58,7 +63,7 @@ class Params:
     arrival_hxbot_rise: float = 50.0
     blip_max_minutes: int = 3
     dry_nose_pct: float = 5.0
-    wet_ohm: float = 1400.0
+    wet_ohm: float = 1400.0               # Heat-Ex Top wet; Heat-Ex Bottom only when bath T is unknown (wet.py)
     settle_min: int = 10
     nose_fault_ap_ohm: float = 1080.0     # between dry (<= 1050) and full (>= 1109) in L06+L07; see module doc
     dry_search_h: float = 6.0
@@ -132,6 +137,8 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
     f = f.copy()
     if "pump" not in f:
         f["pump"] = "backing"
+    # Heat-Ex Bottom minus its wet threshold at this minute's bath temperature (>= 0 is wet)
+    f["hx_bot_wet_margin"] = f["hx_bot"] - hx_bot_threshold(bath_t(f), p.wet_ohm)
     valve = pd.concat([f["rv"].clip(lower=0), f["bv"].clip(lower=0)], axis=1).max(axis=1).fillna(0.0)
     nose = valid_nose(f, p)
     production = f["pump"].eq("boosters")
@@ -223,10 +230,11 @@ def _describe(f: pd.DataFrame, nose: pd.Series, a, b, p: Params) -> dict:
         flags.append("nose_probe_implausible_at_end")
     hb0 = f["hx_bot"].loc[a - 2 * MIN:a].median()
     hb_max = f["hx_bot"].loc[a:b + 5 * MIN].max()
+    hb_reached_wet = f["hx_bot_wet_margin"].loc[a:b + 5 * MIN].max() >= 0
     after = f.loc[a:b + p.settle_min * MIN]
     ht0 = f["hx_top"].loc[a - 2 * MIN:a].median()
     ht_wet = after["hx_top"].max() >= p.wet_ohm
-    hb_wet = after["hx_bot"].max() >= p.wet_ohm
+    hb_wet = after["hx_bot_wet_margin"].max() >= 0
     if ht_wet and ht0 >= p.wet_ohm:
         flags.append("heatex_top_wet_before_fill")
     if (n0 if pd.notna(n0) else 0) >= p.full_nose_pct:
@@ -253,7 +261,7 @@ def _describe(f: pd.DataFrame, nose: pd.Series, a, b, p: Params) -> dict:
                 reached_target=target, overfill=bool(ftype == "top_up" and target == "heatex_top"),
                 flags=";".join(flags),
                 nose_rise=(n1 if pd.notna(n1) else 0) - (n0 if pd.notna(n0) else 0),
-                hxbot_rise=(hb_max - hb0) if pd.notna(hb0) and pd.notna(hb_max) and hb_max >= p.wet_ohm
+                hxbot_rise=(hb_max - hb0) if pd.notna(hb0) and pd.notna(hb_max) and hb_reached_wet
                 else 0.0)
 
 
