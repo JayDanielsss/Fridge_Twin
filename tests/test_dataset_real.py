@@ -98,3 +98,23 @@ def test_jul3_600_torr_hold_is_used(built):
     _, _, _, test = built
     w = test.loc[pd.Timestamp("2024-07-03 05:40", tz="America/Chicago"):pd.Timestamp("2024-07-03 06:15", tz="America/Chicago")]
     assert w.act__gvb_p_setpoint_torr.isin([590, 600]).all()
+
+
+def test_jul6_false_full_reading_is_a_fault_and_dry(built):
+    _, _, _, test = built
+    r = test.loc[pd.Timestamp("2024-07-06 12:00", tz="America/Chicago")]
+    assert r.lbl__nose_level_fault and r.ctx__temp_setpoint_conf == "dry"
+    assert test.lbl__nose_level_fault.sum() > 500
+
+
+def test_jul7_hold_staircase_is_stale(built):
+    _, _, _, test = built
+    w = test.loc[pd.Timestamp("2024-07-07 04:45", tz="America/Chicago"):pd.Timestamp("2024-07-07 05:40", tz="America/Chicago")]
+    assert w.lbl__nose_level_stale.mean() > 0.8
+
+
+def test_card_lists_nose_probe_limits(built):
+    out, _, _, _ = built
+    card = (out / "data_card.md").read_text()
+    for s in ("Nose level probe", "saturates", "ECL #6181", "Jul 6", "HOLD", "Jun 6 20:00"):
+        assert s in card, s

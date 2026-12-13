@@ -11,6 +11,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ..labels.detect import Params
+
 
 def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str]) -> None:
     """Write df[src] into out[dst] for the minutes of each interval (rows in start order)."""
@@ -42,12 +44,22 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
     return out
 
 
-def nose_stale(nose: pd.Series, min_minutes: int = 30) -> pd.Series:
-    """True where the nose level repeats exactly for >= `min_minutes` while strictly between 0 and 100 %
-    (a probe in HOLD repeats its last reading; its CONT/HOLD mode is not logged, so this is inferred)."""
+def nose_stale(nose: pd.Series, min_minutes: int = 10) -> pd.Series:
+    """True where the nose level repeats exactly for >= `min_minutes` while strictly between 0 and 100 %.
+
+    In HOLD the probe updates about every 30 min (Jul 6-7 2024 staircase: 04:42, 05:12, 05:42); in CONT a
+    falling level changes every few minutes (~0.37 % steps). The CONT/HOLD mode is not logged, so this is
+    inferred from the trace."""
     v = nose.to_numpy(float)
-    change = np.r_[True, (v[1:] != v[:-1]) | np.isnan(v[1:])]
+    change = np.r_[True, ~(np.abs(v[1:] - v[:-1]) <= 1e-6)]   # NaN counts as a change; tolerate float noise
     run_id = np.cumsum(change)
     length = pd.Series(run_id).map(pd.Series(run_id).value_counts()).to_numpy()
     stale = (length >= min_minutes) & (v > 0) & (v < 100)
     return pd.Series(stale, index=nose.index)
+
+
+def nose_fault(nose: pd.Series, ap_top: pd.Series, p: Params = Params()) -> pd.Series:
+    """True where the probe reads full (>= `full_nose_pct`) while Ann-Plate Top reads dry
+    (< `nose_fault_ap_ohm`): a false 100 % (Jul 6-7 2024, Cernox 7 at 44-77 K). Same rule as #1."""
+    ap = ap_top.reindex(nose.index)
+    return (nose >= p.full_nose_pct) & (ap < p.nose_fault_ap_ohm)

@@ -133,10 +133,14 @@ def _is_transition(v: np.ndarray, sp: float, spread: float, p: SetpointParams) -
     return r2 > p.ramp_r2 and abs(slope) * 60 > p.ramp_rel_per_h * sp
 
 
-def mark_dry(conf: pd.Series, nose: pd.Series, dry_pct: float = 1.0) -> pd.Series:
-    """Setpoint confidence `dry` where the nose is dry (level <= `dry_pct`): the fridge pressure is then
-    not a bath temperature (e.g. L06 Jun 5-6 2024, pumped empty at ~0.35 Torr). The value is kept."""
-    dry = nose.reindex(conf.index).le(dry_pct) & conf.ne("none")
+def mark_dry(conf: pd.Series, nose: pd.Series, dry_pct: float = 1.0, fault: pd.Series | None = None) -> pd.Series:
+    """Setpoint confidence `dry` where the nose is dry (level <= `dry_pct`, or a false full reading flagged
+    in `fault`): the fridge pressure is then not a bath temperature (e.g. L06 Jun 5-6 2024, pumped empty at
+    ~0.35 Torr; L08 Jul 6 2024, probe stuck at 100 %). The value is kept."""
+    dry = nose.reindex(conf.index).le(dry_pct)
+    if fault is not None:
+        dry |= fault.reindex(conf.index, fill_value=False).astype(bool)
+    dry &= conf.ne("none")
     return conf.where(~dry, "dry")
 
 

@@ -10,7 +10,7 @@ import pandas as pd
 from ..labels.pipeline import Labels, build as build_labels
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
-from .minute_labels import minute_labels, nose_stale
+from .minute_labels import minute_labels, nose_fault, nose_stale
 from .setpoint import SetpointParams, infer, mark_dry
 
 SPLITS = {"train": ("L06", "L07"), "test": ("L08",)}
@@ -26,7 +26,7 @@ DERIVED: list[ChannelSpec] = [
     _c("ctx__insert", "", "timeline:target_loads", "insert type (production / calibration)"),
     _c("ctx__top_cup", "", "timeline:target_loads", "top-cup material"),
     _c("ctx__temp_setpoint_k", "K", "derived:setpoint", "inferred temperature setpoint (ITS-90 of the pressure plateau)"),
-    _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried / dry (nose <= 1 %) / none"),
+    _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried / dry (nose <= 1 % or a false full reading) / none"),
     _c("ctx__temp_setpoint_suspended", "bool", "derived:labels", "minute inside a fill (setpoint suspended)"),
     _c("obs__fridge_t_k", "K", "derived:its90", "nose bath temperature from fridge pressure via ITS-90 He-4"),
     _c("phys__te_measurement", "bool", "timeline:state_timeline", "fridge held for a TE measurement (logbook-confirmed list te_periods.csv, else timeline)"),
@@ -40,7 +40,8 @@ DERIVED: list[ChannelSpec] = [
     _c("lbl__non_fill_kind", "", "labels:#1", "valve opening that was not a fill: blip / stall / feed / ..."),
     _c("lbl__boiloff_id", "", "labels:#1", "boil-off cooling interval id"),
     _c("lbl__excluded_reason", "", "labels:#1", "why the minute is outside an episode (#1 exclusions: production, quench, no_fill, atm_window, ...)"),
-    _c("lbl__nose_level_stale", "bool", "derived:nose", "nose level exactly flat >= 30 min mid-range (probe in HOLD, inferred)"),
+    _c("lbl__nose_level_stale", "bool", "derived:nose", "nose level exactly flat >= 10 min mid-range (probe in HOLD, ~30 min updates; inferred)"),
+    _c("lbl__nose_level_fault", "bool", "derived:nose", "probe reads >= 99 % while Ann-Plate Top reads dry (< 1080 ohm): a false full reading"),
 ]
 
 
@@ -69,7 +70,8 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
     per, segs = infer(f.obs__fridge_1000_torr, f.obs__fridge_100_torr, f.act__gvb_pos_turns,
                       pd.Series(lbl.lbl__fill_id.notna().to_numpy(), idx), sp)
     f = pd.concat([f, per], axis=1)
-    f["ctx__temp_setpoint_conf"] = mark_dry(f.ctx__temp_setpoint_conf, f.obs__nose_lhe_pct)
+    fault = nose_fault(f.obs__nose_lhe_pct, f.obs__ann_plate_top_ohm)
+    f["ctx__temp_setpoint_conf"] = mark_dry(f.ctx__temp_setpoint_conf, f.obs__nose_lhe_pct, fault=fault)
     f["act__sep_setpoint_slm"] = src.separator_setpoints().reindex(idx)
     f["ctx__pump_state"] = pump
     f["ctx__gate_valve_open"] = pump.eq("boosters")
@@ -83,6 +85,7 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
     f["lbl__split"] = split_of(load.load_id)
     f = pd.concat([f, lbl], axis=1)
     f["lbl__nose_level_stale"] = nose_stale(f.obs__nose_lhe_pct)
+    f["lbl__nose_level_fault"] = fault
     segs.insert(0, "load", load.load_id)
     return f[columns_table().name.tolist()], segs
 

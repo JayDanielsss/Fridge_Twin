@@ -40,6 +40,23 @@ KNOWN_ISSUES = [
     "CONT/HOLD mode is not recorded.",
 ]
 
+NOSE_PROBE = [
+    "**Saturates at 100 % below Heat-Ex Bottom**: 'below the He.ex bottom (above nose 100%)' (ELOG #1113); "
+    "'~8 hrs from the Heat Ex. Bottom to 100% level' (ECL #5683). It cannot show a fill rising to its target "
+    "or an overfill: use Heat-Ex Bottom/Top and Ann-Plate Top above 100 %, as operators did (ECL #5886, #5863).",
+    "**False 100 % while dry** (`lbl__nose_level_fault`): Jul 6 2024 08:10-08:40 and 10:10-19:49, Jul 7 "
+    "14:10-15:10, with Cernox 7 at 44-77 K and Ann-Plate Top ~1030 ohm (data; not mentioned in the logs, "
+    "operators watched Cernox, ECL #6156 #6157). Those minutes count as `dry` for the setpoint confidence.",
+    "**Reads below zero when empty**, down to -5 %: 'Nose LHe level is -3%' (ECL #6181). Steps of ~0.37 %.",
+    "**HOLD mode** updates about every 30 min (Jul 6-7 staircase: 04:42, 05:12, 05:42), CONT about every "
+    "minute (Jun 17 fill). The mode is not recorded (the only logged nose-probe change is May 1, ECL #5124); "
+    "`lbl__nose_level_stale` marks flat runs >= 10 min between 0 and 100 %.",
+    "**No calibration**: what height 0 % and 100 % are is not documented and no offset change is logged. In "
+    "the Jun 17 fill Ann-Plate Top went cold when the probe read only 31-37 %.",
+    "**Unverifiable**: L06 Jun 6 20:00 - Jun 9 22:00 reads ~100 % almost throughout; the calibration insert "
+    "has no Cernox to cross-check it.",
+]
+
 
 def _md(df: pd.DataFrame) -> str:
     df = df.reset_index() if df.index.name or not isinstance(df.index, pd.RangeIndex) else df
@@ -96,6 +113,13 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "Small samples: cold fills and boil-off intervals are rare; Cernox (target temperature) exists only "
         "with the production insert, so L07 is the only training load with it.\n",
         "## Known bad and special channels\n", *[f"- {s}" for s in KNOWN_ISSUES], "",
+        "## Nose level probe\n",
+        "A rough level indicator between 0 and 100 %, and only with liquid in the fridge (checked against the "
+        "logbook RAG; answer cached in `outputs/dataset/rag_answers.json`).\n",
+        *[f"- {s}" for s in NOSE_PROBE],
+        f"\nFlagged minutes: fault {int(d.lbl__nose_level_fault.sum())}, stale (HOLD) "
+        f"{int(d.lbl__nose_level_stale.sum())}, reading exactly 100 % "
+        f"{round(100 * d.obs__nose_lhe_pct.ge(99.95).mean(), 1)} % of all minutes.\n",
         "## Temperature setpoint\n",
         "GV-bypass mode is inferred from its motion (PID = moving, manual = frozen); PID set points are "
         "fridge-pressure plateaus, converted to K with ITS-90 He-4. Confidence: `high` (PID, long, quiet), "

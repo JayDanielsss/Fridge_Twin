@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
-from fridge_twin.dataset.minute_labels import minute_labels, nose_stale
+from fridge_twin.dataset.minute_labels import minute_labels, nose_fault, nose_stale
 
 
 def T(s):
@@ -70,7 +70,28 @@ def test_mode_priority():
 def test_nose_stale():
     nose = pd.Series(np.linspace(100, 0, len(IDX)), IDX)
     nose.iloc[100:130] = 55.0      # 30 min flat, mid-range -> stale
-    nose.iloc[300:329] = 40.0      # 29 min -> not stale
-    nose.iloc[500:600] = 100.0     # flat at full -> not stale
+    nose.iloc[300:309] = 40.0      # 9 min -> not stale
+    nose.iloc[400:410] = 30.0      # 10 min -> stale (HOLD updates ~every 30 min; CONT changes every few)
+    nose.iloc[500:600] = 100.0     # flat at full (saturated) -> not stale
     st = nose_stale(nose)
-    assert st.iloc[100:130].all() and st.sum() == 30
+    assert st.iloc[100:130].all() and st.iloc[400:410].all() and st.sum() == 40
+
+
+def test_hold_staircase_is_stale():
+    """Jul 7 2024: HOLD samples at 04:42, 05:12, 05:42 and flat in between."""
+    nose = pd.Series(np.repeat([60.0, 55.0, 50.0, 45.0], 30), IDX[:120])
+    assert nose_stale(nose).all()
+
+
+def test_nose_fault_is_full_reading_with_dry_ann_plate():
+    """Jul 6 2024: the probe read 100% for hours while Ann-Plate Top read ~1030 ohm (warm, dry)."""
+    idx = IDX[:4]
+    nose = pd.Series([100.0, 100.0, 99.5, 60.0], idx)
+    ap = pd.Series([1030.0, 1460.0, 1050.0, 1030.0], idx)
+    assert list(nose_fault(nose, ap)) == [True, False, True, False]
+    assert not nose_fault(nose, pd.Series(np.nan, idx)).any()
+
+
+def test_float_noise_from_minute_averages_does_not_break_a_run():
+    nose = pd.Series(91.126, IDX[:30]) + np.where(np.arange(30) % 2, 5e-14, 0.0)
+    assert nose_stale(nose).all()

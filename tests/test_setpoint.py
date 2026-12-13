@@ -158,3 +158,11 @@ def test_dry_nose_marks_setpoint_confidence_dry():
     nose = pd.Series([0.5, 0.9, -3.0, 0.0], idx)
     assert list(mark_dry(conf, nose)) == ["dry", "dry", "dry", "none"]
     assert list(mark_dry(conf, pd.Series([50, np.nan, 2.0, 0], idx))) == ["low", "high", "carried", "none"]
+
+
+def test_nose_fault_minutes_are_dry():
+    from fridge_twin.dataset.setpoint import mark_dry
+    idx = _idx(2)
+    conf = pd.Series(["high", "high"], idx)
+    out = mark_dry(conf, pd.Series([100.0, 100.0], idx), fault=pd.Series([True, False], idx))
+    assert list(out) == ["dry", "high"]
