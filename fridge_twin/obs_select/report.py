@@ -1,0 +1,159 @@
+"""Plots, report and the ADR-0003 draft for observation selection. Loadings and variance only, never PC scores."""
+
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from scipy.cluster.hierarchy import dendrogram  # noqa: E402
+
+from ..dataset.card import _md  # noqa: E402
+from .analysis import PCAResult  # noqa: E402
+from .data import MUST_KEEP, FitData  # noqa: E402
+
+SATURATION_TORR = 124.0
+
+
+def _scree(pca: PCAResult, path: Path) -> None:
+    k = len(pca.explained)
+    x = np.arange(1, k + 1)
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.bar(x, pca.explained * 100, color="#4C78A8", label="per component")
+    ax.plot(x, np.cumsum(pca.explained) * 100, "o-", color="#F58518", ms=3, label="cumulative")
+    ax.axhline(95, color="grey", ls="--", lw=1)
+    ax.axvline(pca.n95, color="grey", ls=":", lw=1)
+    ax.text(pca.n95 + 0.3, 50, f"{pca.n95} components reach 95 %", color="grey")
+    ax.set(xlabel="principal component", ylabel="explained variance (%)", ylim=(0, 102),
+           title="Scree: standardized train-split fit minutes")
+    ax.legend(loc="center right", frameon=False)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def _dendrogram(Z: np.ndarray, labels: list[str], threshold: float, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(8, max(4.0, 0.28 * len(labels))))
+    if len(Z):
+        dendrogram(Z, labels=[c.split("__", 1)[1] for c in labels], orientation="right", ax=ax,
+                   color_threshold=1 - threshold, above_threshold_color="#999999")
+        ax.axvline(1 - threshold, color="#E45756", ls="--", lw=1)
+        musts = {c.split("__", 1)[1] for c in MUST_KEEP}
+        for t in ax.get_yticklabels():
+            if t.get_text() in musts:
+                t.set_fontweight("bold")
+    ax.set(xlabel="1 - max(|Pearson|, |Spearman|)  (dashed: cut; bold: must-keep)", title="Channel correlation clusters")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFrame, threshold: float,
+            argv: list[str]) -> str:
+    sat = float((fit.raw["obs__fridge_100_torr"] >= SATURATION_TORR).mean() * 100) \
+        if "obs__fridge_100_torr" in fit.raw else float("nan")
+    multi = table[table.cluster_id >= 0].groupby("cluster_id").filter(lambda g: len(g) > 1)
+    cum = np.cumsum(pca.explained)
+    chk = checks.assign(abs_r=checks.abs_r.round(3),
+                        same_cluster=[_same(table, a, b) for a, b in zip(checks.a, checks.b)])
+    kept = table[table.kept]
+    lines = [
+        "# Observation selection (issue #3)",
+        "",
+        f"Generated {dt.datetime.now():%Y-%m-%d %H:%M} by `python -m fridge_twin.obs_select {' '.join(argv)}`.",
+        "",
+        "Fit on the **train split only** (L06 + L07; `test.parquet` is never opened): hold-mode minutes inside "
+        "an episode plus fill minutes, without false-full nose readings. `ctx__*` columns are excluded. "
+        "PCA and clustering choose channels; **PC scores are never used as observations**.",
+        "",
+        "## Data",
+        "",
+        f"- Fit minutes selected: {fit.n_rows_selected}; dropped for a missing candidate: "
+        f"{fit.n_rows_dropped_nan}; used: {len(fit.X)}.",
+        f"- Channels fitted: {fit.X.shape[1]}. Constant on fit rows: {', '.join(fit.constant) or 'none'}.",
+        f"- log10 before standardizing: {', '.join(fit.logged) or 'none'}.",
+        f"- Fridge/100 at or above 124 Torr: {sat:.1f} % of fit minutes (it saturates at ~125 Torr).",
+        "",
+        "## PCA",
+        "",
+        f"**{pca.n95} components for 95 % variance** (of {len(pca.explained)}). Cumulative: "
+        + ", ".join(f"PC{i + 1} {c * 100:.1f} %" for i, c in enumerate(cum[:max(pca.n95, 3)])) + ".",
+        "",
+        "## Named redundancy checks",
+        "",
+        _md(chk),
+        f"## Clusters with more than one channel (cut at |r| >= {threshold})",
+        "",
+        _md(multi[["cluster_id", "channel", "kept", "reason"]].sort_values(["cluster_id", "channel"]).reset_index(drop=True)) if len(multi) else "None.\n",
+        f"## Kept ({len(kept)})",
+        "",
+        _md(kept[["channel", "cluster_id", "reason"]].reset_index(drop=True)),
+        "## Review",
+        "",
+        "- `fridge_twin/obs_select/priority.csv` (rank within a cluster, and `exclude_reason`) is an initial "
+        "proposal **to review**: edit it and rerun.",
+        "- Full table: `selection.csv`; loadings: `loadings.csv`; plots: `scree.png`, `dendrogram.png`.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _same(table: pd.DataFrame, a: str, b: str) -> bool | None:
+    ids = table.set_index("channel").cluster_id
+    if a not in ids or b not in ids or ids[a] < 0 or ids[b] < 0:
+        return None
+    return bool(ids[a] == ids[b])
+
+
+def _adr(table: pd.DataFrame, pca: PCAResult, threshold: float) -> str:
+    kept, dropped = table[table.kept], table[~table.kept]
+    return "\n".join([
+        "# ADR-0003: Observation space (draft)",
+        "",
+        f"Date: {dt.date.today()}. Status: **draft for Jay's sign-off** (issue #3).",
+        "",
+        "## Decision",
+        "The fill-twin agent observes these real DAQ channels each 1-minute step. They were chosen on the train "
+        "split (L06 + L07, hold and fill minutes) by correlation clustering (|r| = max of |Pearson| and |Spearman|) "
+        f"(cut at |r| >= {threshold}), keeping one physically meaningful channel per cluster; a must-keep list "
+        f"bypasses the analysis. PCA ({pca.n95} components reach 95 % variance) only describes the redundancy: "
+        "principal components are never used as observations, and no simulator-internal state is observed. "
+        "Channels must work with both the calibration and the production insert.",
+        "",
+        f"### Kept ({len(kept)})",
+        "",
+        *[f"- `{r.channel}`: {r.reason}" for r in kept.itertuples()],
+        "",
+        f"### Dropped ({len(dropped)})",
+        "",
+        *[f"- `{r.channel}`: {r.reason}" for r in dropped.itertuples()],
+        "",
+        "## Consequences",
+        "- The environment (#5) exposes exactly the kept channels; the twins (#6, #7) must predict them.",
+        "- Valve positions are the measured pots, not the commands.",
+        "- Rerun `python -m fridge_twin.obs_select` if the dataset or `priority.csv` changes.",
+        "",
+    ])
+
+
+def write_outputs(out: Path, fit: FitData, corr: pd.DataFrame, Z: np.ndarray, clusters: pd.Series,
+                  pca: PCAResult, table: pd.DataFrame, checks: pd.DataFrame, threshold: float,
+                  argv: list[str]) -> dict[str, Path]:
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    p = {k: out / v for k, v in dict(
+        selection="selection.csv", loadings="loadings.csv", checks="redundancy_checks.csv",
+        scree="scree.png", dendrogram="dendrogram.png", report="report.md", adr="adr-0003-draft.md").items()}
+    table.to_csv(p["selection"], index=False, float_format="%.4f")
+    pca.loadings.iloc[:, :pca.n95].rename_axis("channel").to_csv(p["loadings"], float_format="%.4f")
+    checks.to_csv(p["checks"], index=False, float_format="%.4f")
+    _scree(pca, p["scree"])
+    _dendrogram(Z, list(clusters.index), threshold, p["dendrogram"])
+    p["report"].write_text(_report(fit, pca, table, checks, threshold, argv))
+    p["adr"].write_text(_adr(table, pca, threshold))
+    return p

@@ -249,12 +249,67 @@ def test_redundancy_checks_cover_named_pairs():
              "act__bv_pos_turns", *D.RESISTORS_BY_HEIGHT]
     X = pd.DataFrame(RNG.normal(size=(100, len(names))), columns=names)
     chk = SEL.redundancy_checks(A.spearman_abs(X))
-    assert list(chk.columns) == ["pair", "a", "b", "abs_rho"] and len(chk) == 13
+    assert list(chk.columns) == ["pair", "a", "b", "abs_r"] and len(chk) == 13
     assert ("act__rv_cmd_turns", "act__rv_pos_turns") in set(zip(chk.a, chk.b))
-    assert chk.abs_rho.between(0, 1).all()
+    assert chk.abs_r.between(0, 1).all()
 
 
 def test_priority_file_loads():
     pr = SEL.load_priority()
     assert list(pr.columns) == ["channel", "rank", "exclude_reason"]
     assert not set(pr.channel) & set(D.MUST_KEEP)
+
+
+# --- Task 4: CLI, report, plots, ADR draft -------------------------------------------------------
+import re  # noqa: E402
+
+from fridge_twin.obs_select.__main__ import main as obs_main  # noqa: E402
+
+
+def _cli(tmp_path, df=None):
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    df = _frame() if df is None else df
+    for c in ("obs__heat_ex_bottom_ohm", "obs__ann_plate_top_ohm"):
+        df[c] = df["obs__heat_ex_top_ohm"] * (1.1 if "bottom" in c else 0.9) + RNG.normal(0, 30, len(df))
+    df["obs__separator_return_slm"] = RNG.normal(10, 1, len(df))
+    df.to_parquet(ds / "train.parquet")
+    out = tmp_path / "out"
+    assert obs_main(["--dataset", str(ds), "--out", str(out)]) == 0
+    return out
+
+
+def test_cli_end_to_end_synthetic(tmp_path):
+    out = _cli(tmp_path)
+    for f in ("selection.csv", "loadings.csv", "redundancy_checks.csv", "scree.png", "dendrogram.png",
+              "report.md", "adr-0003-draft.md"):
+        assert (out / f).exists(), f
+    sel = pd.read_csv(out / "selection.csv")
+    assert list(sel.columns) == COLS
+    assert sel.set_index("channel").loc[[c for c in D.MUST_KEEP], "kept"].all()
+    pc = re.compile(r"^PC\d+$")
+    for f in ("selection.csv", "redundancy_checks.csv"):
+        assert not any(pc.match(c) for c in pd.read_csv(out / f).columns)
+    report = (out / "report.md").read_text()
+    assert "components for 95 % variance" in report
+    adr = (out / "adr-0003-draft.md").read_text()
+    assert "ADR-0003" in adr and "never" in adr.lower()
+
+
+def test_report_states_fridge100_saturation(tmp_path):
+    df = _frame()
+    df.loc[df.index[:50], "obs__fridge_100_torr"] = 125.2
+    report = (_cli(tmp_path, df) / "report.md").read_text()
+    m = re.search(r"Fridge/100 at or above 124 Torr: ([\d.]+) %", report)
+    assert m and float(m.group(1)) > 0
+
+
+def test_mostly_tied_linear_pair_clusters():
+    """A valve closed 90 % of the time (pot noise at zero) is still redundant with its command."""
+    n = 2000
+    cmd = np.where(RNG.uniform(size=n) < 0.9, 0.0, RNG.uniform(0.5, 3, n))
+    pos = cmd + RNG.normal(0, 0.002, n)
+    X = pd.DataFrame({"cmd": cmd, "pos": pos})
+    X = (X - X.mean()) / X.std(ddof=0)
+    assert A.abs_corr(X).loc["cmd", "pos"] > 0.99
+    assert A.cluster(A.abs_corr(X), 0.95)[0].nunique() == 1

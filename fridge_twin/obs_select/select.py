@@ -63,7 +63,7 @@ def select(fit: FitData, corr: pd.DataFrame, clusters: pd.Series, pca: PCAResult
                 reason = f"excluded: {excluded[c]}"
             elif keep:
                 k = max(keep, key=lambda m: corr.loc[c, m])
-                reason = f"redundant with {k} (|rho|={corr.loc[c, k]:.3f})"
+                reason = f"redundant with {k} (|r|={corr.loc[c, k]:.3f})"
             else:
                 reason = f"cluster {cid} has no keepable channel"
             partner = off[c].idxmax() if off[c].notna().any() else ""
@@ -92,6 +92,6 @@ def redundancy_checks(corr: pd.DataFrame) -> pd.DataFrame:
         pairs.append((f"{_short(a)} vs {_short(b)} (neighbouring resistors)", a, b))
     out = []
     for name, a, b in pairs:
-        rho = float(corr.loc[a, b]) if a in corr.index and b in corr.index else np.nan
-        out.append(dict(pair=name, a=a, b=b, abs_rho=rho))
-    return pd.DataFrame(out, columns=["pair", "a", "b", "abs_rho"])
+        r = float(corr.loc[a, b]) if a in corr.index and b in corr.index else np.nan
+        out.append(dict(pair=name, a=a, b=b, abs_r=r))
+    return pd.DataFrame(out, columns=["pair", "a", "b", "abs_r"])
