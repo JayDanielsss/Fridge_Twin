@@ -1,7 +1,7 @@
 """ITS-90 He-4 vapour-pressure scale, Torr <-> K.
 
 T90 = sum_i A_i [(ln(p/Pa) - B) / C]^i, with one coefficient set above the lambda point (37.80 Torr)
-and one below. The scale is defined for 1.25-5.0 K; the low-range formula is extrapolated down to 0.9 K
+and one below. The scale is defined for 1.25-5.0 K; the low-range formula is extrapolated below it
 because pumped baths sit at 0.3-0.8 Torr (~1.1-1.2 K); below ~0.1 Torr the polynomial folds back, so the
 extrapolation stops at 1.0 K. Values outside 1.0-5.0 K come back as NaN.
 """
