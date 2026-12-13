@@ -29,6 +29,7 @@ from matplotlib.patches import Patch  # noqa: E402
 
 from .. import sources as S  # noqa: E402
 from ..util import runs  # noqa: E402
+from .wet import bath_t, hx_bot_threshold  # noqa: E402
 
 TZ = S.CENTRAL
 INK, INK2, INK3 = "#191919", "#666666", "#9c9c9c"
@@ -197,8 +198,10 @@ def plot_window(lab, t0: pd.Timestamp, t1: pd.Timestamp, title: str, path: Path,
     for col, name, ls in (("ap_top", "Ann-Plate Top", "-"), ("hx_bot", "Heat-Ex Bottom", (0, (5, 2))),
                           ("hx_top", "Heat-Ex Top", (0, (1, 1.5)))):
         ax_r.plot(fr.index, fr[col], color=INK if col == "ap_top" else INK2, lw=1.6, ls=ls, label=name)
+    ax_r.plot(fr.index, hx_bot_threshold(bath_t(fr), wet_ohm), color=INK3, lw=0.9, ls=(0, (5, 2)),
+              label="Heat-Ex Bottom wet (follows bath T)")
     ax_r.axhline(wet_ohm, color=INK3, lw=0.8, ls=":")
-    ax_r.text(1.0, wet_ohm, f" wet {wet_ohm:.0f} Ω", transform=ax_r.get_yaxis_transform(),
+    ax_r.text(1.0, wet_ohm, f" Heat-Ex Top wet {wet_ohm:.0f} Ω", transform=ax_r.get_yaxis_transform(),
               fontsize=7.5, color=INK2, va="center", ha="left")
     ax_r.set_ylabel("resistors\n(Ω)")
     ax_r.legend(loc="upper left", fontsize=8, ncol=3, frameon=True, facecolor="white", edgecolor="none", framealpha=0.9)
@@ -290,7 +293,7 @@ def write_plots(lab, out: Path, days: bool = True, only: list[str] | None = None
 def _write_index(pdir: Path, ev: pd.DataFrame, day_files, wet_ohm: float) -> None:
     lines = ["# Review plots for the labelled periods", "",
              "Each plot stacks: labels and logbook mentions, run/bypass valve turns, nose level, fridge "
-             f"resistors (wet line {wet_ohm:.0f} Ω), magnet LHe (green band: magnet fill), separator flow. Grey "
+             f"resistors (dashed: Heat-Ex Bottom wet threshold, which follows bath T; dotted: Heat-Ex Top wet at {wet_ohm:.0f} Ω), magnet LHe (green band: magnet fill), separator flow. Grey "
              "background is production mode (boosters on); the hatched row at the top marks windows excluded "
              "from episodes, with the reason. "
              "Close-ups print the logbook lines in or matched to the window under the plot.", "",

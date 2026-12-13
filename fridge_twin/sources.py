@@ -39,6 +39,7 @@ FILL_CHANNELS = {
     "MagRetBypass/record:MagRetBypass Opening": "magret",
     "GVBypass/record:GVBypass Opening": "gvb",
     "mks670/p1000:Fridge/1000": "p_fridge",
+    "mks670/p0100:Fridge/100": "p100",
 }
 
 

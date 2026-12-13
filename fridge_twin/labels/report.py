@@ -208,12 +208,15 @@ A minute is open when either valve is above {d['open_turns']} turns. Boil-off co
 {d['boiloff_min_minutes']} min (gaps up to {d['boiloff_merge_gap_min']} min bridged); it is a mode, not a fill.
 With the boosters on, only openings of >= {d['production_fill_turns']} turns are fill candidates (the rest is
 the production feed). A candidate is a fill when liquid arrives: the nose rises by >= {d['arrival_nose_rise']}%,
-or Heat-Ex Bottom rises by >= {d['arrival_hxbot_rise']} ohm and reaches {d['wet_ohm']:.0f} ohm (a rise alone can
+or Heat-Ex Bottom rises by >= {d['arrival_hxbot_rise']} ohm and reads wet (a rise alone can
 be the fridge pressure dropping when the GV bypass opens). No liquid: a blip (<= {d['blip_max_minutes']} min),
 a fill stall, or, with the nose already full, a no-response; a sub-{d['feed_max_turns']}-turn opening with a
 full nose is a continuous feed. A fill from a nose at <= {d['dry_nose_pct']}% is a cold fill, otherwise a top-up.
-The target reached is read from Heat-Ex Top / Bottom crossing {d['wet_ohm']:.0f} ohm by {d['settle_min']} min after
-the close. Nose readings of >= 99% while Ann-Plate Top is below {d['nose_fault_ap_ohm']:.0f} ohm are treated as a
+The target reached is read from Heat-Ex Top / Bottom reading wet by {d['settle_min']} min after
+the close. Heat-Ex Bottom is wet at or above a threshold that follows the bath temperature (from fridge pressure):
+a wet sensor reads less when the bath is warmer, ~1426 ohm at 1.1 K down to ~1253 ohm at 4.1 K (`labels/wet.py`,
+fitted on L06 + L07 only). Heat-Ex Top has no such fit and is wet at or above {d['wet_ohm']:.0f} ohm, which is also
+Heat-Ex Bottom's threshold for minutes with no bath temperature. Nose readings of >= 99% while Ann-Plate Top is below {d['nose_fault_ap_ohm']:.0f} ohm are treated as a
 probe fault (seen Jul 6-7 2024).
 
 **Operator LHe draw** (`fridge_twin/labels/lhe.py`). Lines are fitted to the magnet LHe level (litres) over
