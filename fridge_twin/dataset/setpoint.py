@@ -20,7 +20,7 @@
    pressure set point only while both that segment and the minute are under PID. A load with no usable
    segment gets NaN with confidence `none`. `mark_dry` then sets `dry` where the nose is dry.
 
-Fridge pressure is the 100 Torr gauge below 100 Torr (better resolution), else the 1000 Torr gauge.
+Fridge pressure is the 100 Torr gauge below `FRIDGE_100_SWITCH_TORR` (better resolution), else the 1000 Torr gauge.
 
 **Not causal.** Whole-segment medians, centred rolling windows and the backward fill of the first segment mean
 the value at minute t depends on pressure after t. `ctx__temp_setpoint_k`, its confidence and
@@ -34,6 +34,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 
+from .adapter import FRIDGE_100_SWITCH_TORR
 from .vapour import its90_t
 
 
@@ -60,7 +61,8 @@ class SetpointParams:
 
 
 def fridge_pressure(p1000: pd.Series, p100: pd.Series) -> pd.Series:
-    return p100.where(p100 < 100, p1000)
+    """Fridge/100 below `FRIDGE_100_SWITCH_TORR`, else Fridge/1000."""
+    return p100.where(p100 < FRIDGE_100_SWITCH_TORR, p1000)
 
 
 def _runs(values: np.ndarray) -> list[tuple[int, int, object]]:

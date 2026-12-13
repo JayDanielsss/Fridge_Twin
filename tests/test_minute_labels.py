@@ -147,3 +147,13 @@ def test_mode_minutes_per_split():
     t = mode_minutes(d)
     assert t.loc["hold", "train"] == 2 and t.loc["excluded", "train"] == 1 and t.loc["boiloff", "test"] == 1
     assert t.loc["pump_off"].sum() == 0
+
+
+def test_card_prints_the_label_params():
+    from fridge_twin.dataset.card import _label_params
+    from fridge_twin.labels.detect import Params
+    from fridge_twin.labels.episodes import EpisodeParams
+    text = "\n".join(_label_params(dict(detect=Params(), episodes=EpisodeParams(max_episode_h=20.0))))
+    assert "`Params` (detect)" in text and "'nose_fault_ap_ohm': 1080.0" in text
+    assert "`EpisodeParams` (episodes)" in text and "'max_episode_h': 20.0" in text
+    assert _label_params(None) == []

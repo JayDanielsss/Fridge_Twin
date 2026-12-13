@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
+from .adapter import FRIDGE_100_SATURATION_TORR, FRIDGE_100_SWITCH_TORR  # noqa: E402
 from .minute_labels import MODES  # noqa: E402
 from .vapour import SCALE_MIN  # noqa: E402
 
@@ -24,8 +26,8 @@ TE_COLOR = "#008a17"
 KNOWN_ISSUES = [
     "**Insert 5** (`obs__insert_5_ohm`) reads open: a known bad channel.",
     "**Heat-Ex Top** was unstable in May 2024; that is before these loads, but check it before trusting it.",
-    "**Fridge/100** (`obs__fridge_100_torr`) saturates at ~125 Torr; above 100 Torr use Fridge/1000. "
-    "`der__fridge_t_k` does this switch.",
+    f"**Fridge/100** (`obs__fridge_100_torr`) saturates at {FRIDGE_100_SATURATION_TORR:g} Torr; at or above "
+    f"{FRIDGE_100_SWITCH_TORR:g} Torr use Fridge/1000. `der__fridge_t_k` does this switch.",
     "**Cernox 7/8 and Insert 1-8** exist only on the production insert. They are blanked (NaN) in L06 "
     "(calibration insert), where they read 0 or open.",
     "**Polarization in L06** is noise (empty cups, at most 0.8%).",
@@ -90,6 +92,16 @@ def mode_minutes(d: pd.DataFrame) -> pd.DataFrame:
     return t.reindex(list(MODES), fill_value=0).rename_axis("mode").rename_axis(None, axis=1)
 
 
+def _label_params(label_params: dict | None) -> list[str]:
+    """The #1 label parameters used for the build (detect.Params, EpisodeParams, LheParams)."""
+    if not label_params:
+        return []
+    out = ["## Label parameters (#1)\n", "The labels in `lbl__` were built with:\n"]
+    for name, prm in label_params.items():
+        out.append(f"- `{type(prm).__name__}` ({name}): `{asdict(prm)}`")
+    return out + [""]
+
+
 def _missing(d: pd.DataFrame, columns: pd.DataFrame) -> pd.DataFrame:
     miss = d.isna().groupby(d.ctx__load).mean().T.mul(100).round(1)
     miss.columns = [f"{c} missing %" for c in miss.columns]
@@ -98,7 +110,7 @@ def _missing(d: pd.DataFrame, columns: pd.DataFrame) -> pd.DataFrame:
 
 
 def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns: pd.DataFrame, out: Path,
-               argv, params, data_root: Path) -> Path:
+               argv, params, data_root: Path, label_params: dict | None = None) -> Path:
     d = pd.concat(frames.values()).sort_index()
     loads = _per_load(d)
     conf = (d.groupby("ctx__load").ctx__temp_setpoint_conf.value_counts(normalize=True).mul(100).round(1)
@@ -142,6 +154,7 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "Share of minutes by confidence (%):\n", _md(conf),
         "Segments:\n", _md(seg_summary),
         f"`SetpointParams`: `{params.as_dict()}`\n",
+        *_label_params(label_params),
         "## Missing data\n",
         "Missing-data rate (% of load minutes) per column. Derived and label columns are NaN by design "
         "outside their intervals.\n",
@@ -172,7 +185,7 @@ def write_plots(frames: dict[str, pd.DataFrame], out: Path) -> list[Path]:
         for mode, color in MODE_COLORS.items():
             _bands(ax1, idx, g.act__gvb_mode.eq(mode), color, 0.08)
         _bands(ax1, idx, g.phys__te_measurement, TE_COLOR, 0.25)
-        p = g.obs__fridge_100_torr.where(g.obs__fridge_100_torr < 100, g.obs__fridge_1000_torr)
+        p = g.obs__fridge_100_torr.where(g.obs__fridge_100_torr < FRIDGE_100_SWITCH_TORR, g.obs__fridge_1000_torr)
         ax1.plot(idx, p, color=INK2, lw=0.6, label="fridge pressure")
         ax1.plot(idx, g.act__gvb_p_setpoint_torr, color=MODE_COLORS["pid"], lw=1.8, label="inferred PID set point")
         ax1.set_yscale("log")

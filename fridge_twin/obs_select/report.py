@@ -14,11 +14,11 @@ import pandas as pd  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 from scipy.cluster.hierarchy import dendrogram, leaves_list  # noqa: E402
 
+from ..dataset.adapter import FRIDGE_100_SATURATION_TORR as SAT  # noqa: E402
 from ..dataset.card import _md  # noqa: E402
 from .analysis import PCAResult, pc_channel_corr, signed_corr  # noqa: E402
 from .data import MUST_KEEP, FitData  # noqa: E402
 
-SATURATION_TORR = 124.0
 # Diverging: red (negative) <- neutral grey -> blue (positive); reference dataviz palette.
 DIVERGING = LinearSegmentedColormap.from_list("rdgybu", ["#ec4647", "#efefef", "#257de0"])
 INK = "#333333"
@@ -30,14 +30,14 @@ WEAK_CORR = 0.3                 # ... as is one with no partner above this |r|
 def _saturation_pct(fit: FitData) -> float:
     if "obs__fridge_100_torr" not in fit.raw:
         return float("nan")
-    return float((fit.raw["obs__fridge_100_torr"] >= SATURATION_TORR).mean() * 100)
+    return float((fit.raw["obs__fridge_100_torr"] >= SAT).mean() * 100)
 
 
 def _saturation_text(fit: FitData) -> str | None:
     sat = _saturation_pct(fit)
     if not sat > SATURATION_NOTE_PCT:
         return None
-    hi = fit.raw.loc[fit.raw.get("obs__fridge_100_torr", pd.Series(dtype=float)) >= SATURATION_TORR]
+    hi = fit.raw.loc[fit.raw.get("obs__fridge_100_torr", pd.Series(dtype=float)) >= SAT]
     rng = ""
     if "obs__fridge_1000_torr" in hi and len(hi):
         q = hi["obs__fridge_1000_torr"].quantile([0.0, 0.5, 1.0]).round(0)
@@ -45,9 +45,9 @@ def _saturation_text(fit: FitData) -> str | None:
     both = "obs__fridge_1000_torr" in MUST_KEEP
     tail = ("Both gauges are must-keeps (Jay, 2026-12-13): together they cover the full range of fridge "
             "pressure and so of bath temperature." if both else
-            "With Fridge/1000 dropped as redundant, the agent cannot see fridge pressure above ~125 Torr. "
+            f"With Fridge/1000 dropped as redundant, the agent cannot see fridge pressure above {SAT:g} Torr. "
             "**Decision for Jay**: keep Fridge/1000 as well, or accept the blind range.")
-    return f"Fridge/100 is saturated at ~125 Torr in {sat:.1f} % of fit minutes{rng}. {tail}"
+    return f"Fridge/100 is saturated at {SAT:g} Torr in {sat:.1f} % of fit minutes{rng}. {tail}"
 
 
 def low_information(fit: FitData, table: pd.DataFrame) -> pd.DataFrame:
@@ -178,7 +178,7 @@ def _report(fit: FitData, pca: PCAResult, table: pd.DataFrame, checks: pd.DataFr
         f"{fit.n_rows_dropped_nan}; used: {len(fit.X)}.",
         f"- Channels fitted: {fit.X.shape[1]}. Constant on fit rows: {', '.join(fit.constant) or 'none'}.",
         f"- log10 before standardizing: {', '.join(fit.logged) or 'none'}.",
-        f"- Fridge/100 at or above 124 Torr: {sat:.1f} % of fit minutes (it saturates at ~125 Torr)."
+        f"- Fridge/100 saturated (at or above {SAT:g} Torr): {sat:.1f} % of fit minutes."
         if sat == sat else "- Fridge/100 is not among the fitted channels (missing or constant).",
         *([f"- {sat_txt}"] if sat_txt else []),
         "",

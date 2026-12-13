@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..labels.detect import Params
 from ..labels.pipeline import Labels, build as build_labels
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
@@ -42,7 +43,7 @@ DERIVED: list[ChannelSpec] = [
     _c("lbl__boiloff_id", "", "labels:#1", "boil-off cooling interval id"),
     _c("lbl__excluded_reason", "", "labels:#1", "why the minute is outside an episode (#1 exclusions: production, quench, no_fill, atm_window, ...)"),
     _c("lbl__nose_level_stale", "bool", "derived:nose", "nose level exactly flat >= 10 min mid-range (probe in HOLD, ~30 min updates; inferred)"),
-    _c("lbl__nose_level_fault", "bool", "derived:nose", "probe reads >= 99 % while Ann-Plate Top reads dry (< 1080 ohm): a false full reading"),
+    _c("lbl__nose_level_fault", "bool", "derived:nose", f"probe reads >= {Params().full_nose_pct:g} % while Ann-Plate Top reads dry (< {Params().nose_fault_ap_ohm:g} ohm): a false full reading"),
 ]
 
 
@@ -115,6 +116,6 @@ def build_dataset(root: Path, loads, out: Path, cache_dir: Path | None = None,
     segments = pd.concat(segs, ignore_index=True)
     segments.to_csv(paths["segments"], index=False)
     merged = {k: pd.concat(v).sort_index() for k, v in frames.items()}
-    paths["card"] = write_card(merged, segments, columns_table(), out, argv, sp, root)
+    paths["card"] = write_card(merged, segments, columns_table(), out, argv, sp, root, label_params=lab.params)
     paths["plots"] = write_plots(merged, out)[0].parent
     return paths

@@ -17,6 +17,10 @@ from .logbook import extract_mentions, match_mentions, plain
 
 MIN = pd.Timedelta(minutes=1)
 DEFAULT_LOADS = ("L06", "L07", "L08")
+FRAME_PAD_H = 12               # minutes read either side of the loads, so events at a load's edge are whole
+BOILOFF_LOG_BEFORE_H = 6       # logbook entries this long before a boil-off interval may describe it ...
+BOILOFF_LOG_AFTER_H = 12       # ... and this long after (end-of-shift summaries)
+MAX_PLAUSIBLE_DRAW_L = 25.0    # a draw above this is asked about (L06-L08 medians: cold fill 14 L, top-up 4 L)
 BOILOFF_RE = re.compile(r"boil[- ]?off|vapou?rs?\b|equilibrium configuration|"
                         r"keep(?:ing)? (?:the )?(?:ammonia|fridge|target|nh3)[^.]{0,40}(?:cool|cold)|"
                         r"separa?tor[^.]{0,25}\b0 ?slm|closed? (?:the )?separa?tor|separa?tor (?:is |was )?closed",
@@ -56,7 +60,7 @@ def _ids(df: pd.DataFrame, prefix: str, width: int, col: str) -> pd.DataFrame:
 def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params: LheParams = LheParams(),
           ep_params: EpisodeParams = EpisodeParams(), cache_dir: Path | None = None) -> Labels:
     ld = S.target_loads(root, list(loads))
-    pad = pd.Timedelta(hours=12)
+    pad = pd.Timedelta(hours=FRAME_PAD_H)
     frame = S.minute_frame(root, ld.start.min() - pad, ld.end.max() + pad)
     frame["pump"] = S.pump_states(root).reindex(frame.index).fillna("no data")
     det = detect(frame, params)
@@ -122,7 +126,8 @@ def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params
 
 
 def _boiloff_entries(entries: pd.DataFrame, start, end) -> str:
-    win = entries[(entries.date >= start - pd.Timedelta(hours=6)) & (entries.date <= end + pd.Timedelta(hours=12))]
+    win = entries[(entries.date >= start - pd.Timedelta(hours=BOILOFF_LOG_BEFORE_H))
+                  & (entries.date <= end + pd.Timedelta(hours=BOILOFF_LOG_AFTER_H))]
     text = win.text.fillna("").map(plain) + " " + win.subject.fillna("")
     hit = win[text.str.contains(BOILOFF_RE)]
     return "; ".join(f"{r.log} #{r.id}" for r in hit.itertuples())
@@ -168,10 +173,10 @@ def find_ambiguous(lab: Labels, p: Params) -> pd.DataFrame:
                 f"{k} {len(g)}" for k, g in unknown.groupby("lhe_method")),
             "During June-July 2024, were the LHe amounts used by individual fridge (nose) fills ever logged, "
             "especially fills done during or right after a magnet fill?")
-    odd = f[(f.operator_lhe_drawn_L < 0) | (f.operator_lhe_drawn_L > 25)]
+    odd = f[(f.operator_lhe_drawn_L < 0) | (f.operator_lhe_drawn_L > MAX_PLAUSIBLE_DRAW_L)]
     if len(odd):
         add("G-lhe-implausible", "lhe_implausible", ", ".join(odd.fill_id),
-            "draw below 0 L or above 25 L (magnet level reading noisy or disturbed): " + "; ".join(
+            f"draw below 0 L or above {MAX_PLAUSIBLE_DRAW_L:g} L (magnet level reading noisy or disturbed): " + "; ".join(
                 f"{r.fill_id} {r.operator_lhe_drawn_L:+.1f} L" for r in odd.itertuples()),
             "How many litres of LHe does a typical fridge top-up and a cold fill take from the magnet "
             "(2024 logbook values)?")
@@ -190,7 +195,7 @@ def find_ambiguous(lab: Labels, p: Params) -> pd.DataFrame:
     for r in lab.boiloff.itertuples():
         if "nose_never_dry" in r.flags:
             add(r.boiloff_id, "boiloff_nose_not_dry", f"{r.boiloff_id} {r.load} {_t(r.start)}-{r.end:%H:%M}",
-                "valves open with the separator below 3 slm, but the nose was never dry",
+                f"valves open with the separator below {p.boiloff_sep_slm:g} slm, but the nose was never dry",
                 f"On {r.start:%b %d} 2024 from {r.start:%H:%M} to {r.end:%H:%M} the run/bypass valves were open "
                 "with the separator flow near 0 slm while the nose was not dry. Was this boil-off cooling, "
                 "or a fill done with the separator closed?")
@@ -214,7 +219,8 @@ def find_ambiguous(lab: Labels, p: Params) -> pd.DataFrame:
                 f"the separator was at ~{fr.sep_flow.loc[a:b].median():.0f} slm. Was the fridge in boil-off "
                 "cooling, a cooldown, or production? Why was the nose not filling?")
     add("Q-windows", "quench_window_length", "quenches.csv",
-        "quench windows use a default length (soft +2 h, hard +6 h) after the logged quench time",
+        f"quench windows use a default length (soft +{lab.params['episodes'].soft_quench_h:g} h, hard "
+        f"+{lab.params['episodes'].hard_quench_h:g} h) after the logged quench time",
         "After a soft or hard magnet quench in June-July 2024, how long did it take for the fridge and "
         "magnet LHe level to return to normal hold operation?")
     return pd.DataFrame(rows, columns=["case_id", "kind", "subject", "detail", "question"])

@@ -303,7 +303,7 @@ def test_report_states_fridge100_saturation(tmp_path):
     df = _frame()
     df.loc[df.index[:50], "obs__fridge_100_torr"] = 125.2
     report = (_cli(tmp_path, df) / "report.md").read_text()
-    m = re.search(r"Fridge/100 at or above 124 Torr: ([\d.]+) %", report)
+    m = re.search(r"Fridge/100 saturated \(at or above 125 Torr\): ([\d.]+) %", report)
     assert m and float(m.group(1)) > 0
 
 

@@ -5,7 +5,7 @@ Excluded (each listed with its reason, clipped to the load):
                      straight after it (boil-off beats production, as in `lbl__mode`)
     pump_stack_off   pump stack off (e.g. the LCW shutdowns Jun 18 and Jun 20)
     no_pump_data     pump-stack state unknown
-    atm_window       fridge at >= 1 atm (Fridge/1000 >= `atm_torr`; load/unload, R08)
+    atm_window       fridge at (nearly) 1 atm (Fridge/1000 >= `atm_torr`; load/unload, R08)
     quench           a magnet quench, from `quenches.csv`, for `soft_quench_h` / `hard_quench_h`
     data_gap         valve or nose reading missing for >= `gap_min` minutes
     partial_fill     the part of a fill cut off by one of the above (an episode never opens or closes mid-fill)
@@ -47,11 +47,12 @@ class EpisodeParams:
     min_episode_h: float = 12.0
     max_episode_h: float = 24.0
     min_stretch_h: float = 2.0
-    atm_torr: float = 730.0
+    atm_torr: float = 730.0          # near 1 atm (760 Torr): Fridge/1000 peaks at 758.7 Torr in L06-L08
     soft_quench_h: float = 2.0
     hard_quench_h: float = 6.0
     gap_min: int = 10
     merge_min: int = 5
+    min_fragment_listed_min: int = 30    # a too-short stretch with no fill is listed only from this long
 
 
 def load_quenches(path: Path = QUENCHES_CSV) -> pd.DataFrame:
@@ -163,7 +164,7 @@ def cut_episodes(f: pd.DataFrame, loads: pd.DataFrame, fills: pd.DataFrame, boil
             in_stretch = hold_fills[(hold_fills.start >= a) & (hold_fills.end <= b)]
             has_bo = bool(bo_min.loc[a:b].any())
             if (b - a) < pd.Timedelta(hours=p.min_stretch_h):
-                if len(in_stretch) or (b - a) >= 30 * MIN:
+                if len(in_stretch) or (b - a) >= p.min_fragment_listed_min * MIN:
                     ex_rows.append(dict(load=ld.load_id, start=a, end=b, duration_h=_hours(a, b),
                                         reason="fragment",
                                         detail=f"allowed stretch shorter than {p.min_stretch_h:g} h"

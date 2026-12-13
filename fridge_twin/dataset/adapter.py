@@ -15,6 +15,11 @@ import pandas as pd
 
 from .. import sources as S
 
+# Fridge/100 (MKS 670, 100 Torr head) pins at 125.23 Torr in L06-L08: at or above this it is saturated.
+FRIDGE_100_SATURATION_TORR = 125.0
+# Fridge pressure is read from Fridge/100 below this (finer resolution, well inside its range), else Fridge/1000.
+FRIDGE_100_SWITCH_TORR = 100.0
+
 GROUPS = ("act", "ctx", "obs", "der", "phys", "lbl")   # der: derived from obs channels, never an observation
 
 
@@ -47,7 +52,7 @@ RAW_CHANNELS: list[ChannelSpec] = [
     _c("ctx__magret_pct", "%", "MagRetBypass/record:MagRetBypass Opening", "MagRet bypass opening"),
     # candidate observations: fridge pressures and level
     _c("obs__fridge_1000_torr", "Torr", "mks670/p1000:Fridge/1000", "fridge pressure, 1000 Torr gauge"),
-    _c("obs__fridge_100_torr", "Torr", "mks670/p0100:Fridge/100", "fridge pressure, 100 Torr gauge (saturates 125)"),
+    _c("obs__fridge_100_torr", "Torr", "mks670/p0100:Fridge/100", f"fridge pressure, 100 Torr gauge (saturates at {FRIDGE_100_SATURATION_TORR:g})"),
     _c("obs__he3_probe_torr", "Torr", "mks670/he3:He3 Probe", "He3 probe pressure"),
     _c("obs__nose_lhe_pct", "%", "fridge_valve/record:Nose LHe Level", "nose LHe level probe"),
     *[_c(f"obs__{n.lower().replace('-', '_').replace(' ', '_')}_ohm", "ohm", LS1 + n, f"{n} resistor")
@@ -80,7 +85,9 @@ RAW_CHANNELS: list[ChannelSpec] = [
 PRODUCTION_INSERT_ONLY = ["phys__cernox7_k", "phys__cernox8_k", *[f"obs__insert_{i}_ohm" for i in range(1, 9)]]
 
 
-CONFIRMED_TE_SPAN = (S.central("2024-06-05 15:21"), S.central("2024-07-08 14:04"))  # L06 start - L08 end
+# The span te_periods.csv was checked over against the logbook RAG: L06 start to L08 end
+# (timeline/target_loads.csv). Outside it, TE periods come from the sibling timeline.
+CONFIRMED_TE_SPAN = (S.central("2024-06-05 15:21"), S.central("2024-07-08 14:04"))
 
 
 def confirmed_te_periods() -> pd.DataFrame:

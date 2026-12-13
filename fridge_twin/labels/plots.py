@@ -120,7 +120,8 @@ def _mention_times(lab) -> pd.DataFrame:
 
 
 def plot_window(lab, t0: pd.Timestamp, t1: pd.Timestamp, title: str, path: Path,
-                focus: tuple | None = None, caption: list[str] | None = None, wet_ohm: float = 1400.0):
+                focus: tuple | None = None, caption: list[str] | None = None, wet_ohm: float | None = None):
+    wet_ohm = lab.params["detect"].wet_ohm if wet_ohm is None else wet_ohm
     fr = lab.frame.loc[t0:t1]
     bands = [b for b in _bands(lab) if b[1] >= t0 and b[0] <= t1]
     ment = _mention_times(lab)
@@ -281,15 +282,15 @@ def write_plots(lab, out: Path, days: bool = True, only: list[str] | None = None
         plot_window(lab, t0, t1, textwrap.shorten(title, 190), pdir / "events" / f"{r.id}.png",
                     focus=(r.start, r.end, r.id), caption=_caption(lab, t0, t1, {r.id}))
     if not only:  # a partial run leaves index.md and review.csv as they were
-        _write_index(pdir, ev, day_files)
+        _write_index(pdir, ev, day_files, lab.params["detect"].wet_ohm)
         _write_review(pdir, ev)
     return pdir
 
 
-def _write_index(pdir: Path, ev: pd.DataFrame, day_files) -> None:
+def _write_index(pdir: Path, ev: pd.DataFrame, day_files, wet_ohm: float) -> None:
     lines = ["# Review plots for the labelled periods", "",
              "Each plot stacks: labels and logbook mentions, run/bypass valve turns, nose level, fridge "
-             "resistors (wet line 1400 Ω), magnet LHe (green band: magnet fill), separator flow. Grey "
+             f"resistors (wet line {wet_ohm:.0f} Ω), magnet LHe (green band: magnet fill), separator flow. Grey "
              "background is production mode (boosters on); the hatched row at the top marks windows excluded "
              "from episodes, with the reason. "
              "Close-ups print the logbook lines in or matched to the window under the plot.", "",
