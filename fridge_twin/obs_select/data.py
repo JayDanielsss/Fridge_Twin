@@ -14,6 +14,7 @@ MUST_KEEP: tuple[str, ...] = (
     "obs__heat_ex_bottom_ohm",
     "obs__heat_ex_top_ohm",
     "obs__fridge_100_torr",
+    "obs__fridge_1000_torr",       # Jay 2026-12-13: Fridge/100 saturates at ~125 Torr; both give the full range
     "obs__separator_return_slm",
     "act__rv_pos_turns",
     "act__bv_pos_turns",

@@ -1,6 +1,5 @@
 channel,rank,exclude_reason
 obs__main_return_slm,1,
-obs__fridge_1000_torr,2,
 obs__separator_top_ohm,3,
 obs__separator_bottom_ohm,4,
 obs__baffle_bottom_ohm,5,

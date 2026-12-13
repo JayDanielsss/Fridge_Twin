@@ -347,3 +347,15 @@ def test_adr_states_fridge100_saturation(tmp_path):
     df.loc[df.index[:80], "obs__fridge_100_torr"] = 125.2
     adr = (_cli(tmp_path, df) / "adr-0003-draft.md").read_text()
     assert "saturat" in adr and "Fridge/1000" in adr
+
+
+def test_both_fridge_gauges_kept(tmp_path):
+    """Jay 2026-12-13: Fridge/100 and Fridge/1000 together cover the full temperature range."""
+    assert {"obs__fridge_100_torr", "obs__fridge_1000_torr"} <= set(D.MUST_KEEP)
+    df = _frame()
+    df.loc[df.index[:80], "obs__fridge_100_torr"] = 125.2
+    out = _cli(tmp_path, df)
+    sel = pd.read_csv(out / "selection.csv").set_index("channel")
+    assert sel.loc["obs__fridge_1000_torr", "kept"] and sel.loc["obs__fridge_100_torr", "kept"]
+    adr = (out / "adr-0003-draft.md").read_text()
+    assert "Decision for Jay" not in adr and "full range" in adr
