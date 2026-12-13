@@ -31,3 +31,16 @@ episodes are in `fridge_twin/labels/quenches.csv`.
 The review plots (`plots/index.md`) show one 24 h plot per day and one close-up per fill, boil-off interval,
 non-fill opening and unmatched logbook mention, with the logbook lines printed under each close-up. Record
 verdicts in `plots/review.csv`; regenerating keeps them.
+
+## Episode dataset (phase 1, issue #2)
+
+```bash
+.venv/bin/python -m fridge_twin.dataset                # L06-L08 -> outputs/dataset/
+.venv/bin/python -m fridge_twin.dataset --loads L07 --out /tmp/l07   # quick partial build
+```
+
+Writes `train.parquet` (L06 + L07) and `test.parquet` (L08): every minute of each load, US Central, with
+column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate observations), `phys__`
+(polarization, TE periods, Cernox) and `lbl__` (fills, episodes, mode from #1). Also `columns.csv` (units and
+sources), `setpoint_segments.csv` (inferred GV-bypass mode, pressure set point and temperature setpoint, with
+confidence), `plots/setpoint_<load>.png` and `data_card.md` (counts per split, missing data, known bad channels).

@@ -62,22 +62,28 @@ def _months(start: pd.Timestamp, end: pd.Timestamp) -> list[str]:
                                                          freq="M")]
 
 
-def minute_frame(root: Path, start, end, channels: dict[str, str] = FILL_CHANNELS) -> pd.DataFrame:
-    """Wide 1-minute frame (Central index, every minute present; gaps are NaN)."""
+def minute_frame(root: Path, start, end, channels: dict[str, str] = FILL_CHANNELS, kind: str = "cryo",
+                 missing_ok: bool = False) -> pd.DataFrame:
+    """Wide 1-minute frame (Central index, every minute present; gaps are NaN).
+
+    `kind` is the store sub-folder (`cryo`, `pol`, ...). With `missing_ok`, a range with no store
+    files gives an all-NaN frame instead of an error."""
     start, end = central(start), central(end)
+    full = pd.date_range(start.floor("min"), end.floor("min"), freq="1min", name="t")
     frames = []
     for month in _months(start, end):
-        path = root / "Data" / "_store" / "bins" / "cryo" / f"{month}.parquet"
+        path = root / "Data" / "_store" / "bins" / kind / f"{month}.parquet"
         if path.exists():
             frames.append(pq.read_table(path, columns=["channel", "t", "mean"],
                                         filters=[("channel", "in", list(channels))]).to_pandas())
     if not frames:
-        raise FileNotFoundError(f"No cryo store bins between {start} and {end}")
+        if missing_ok:
+            return pd.DataFrame(float("nan"), index=full, columns=list(dict.fromkeys(channels.values())))
+        raise FileNotFoundError(f"No {kind} store bins between {start} and {end}")
     long = pd.concat(frames, ignore_index=True)
     long["channel"] = long["channel"].astype(str).map(channels)
     wide = long.pivot_table(index="t", columns="channel", values="mean", aggfunc="mean")
     wide.index = wide.index.tz_convert(CENTRAL)
-    full = pd.date_range(start.floor("min"), end.floor("min"), freq="1min")
     wide = wide.reindex(full)
     for col in channels.values():
         if col not in wide:
@@ -90,8 +96,8 @@ def _central_col(s: pd.Series) -> pd.Series:
     return pd.to_datetime(s).dt.tz_localize(CENTRAL, ambiguous="NaT", nonexistent="NaT")
 
 
-def target_loads(root: Path, loads: list[str]) -> pd.DataFrame:
-    df = pd.read_csv(root / "timeline" / "target_loads.csv", usecols=["load_id", "start", "end"])
+def target_loads(root: Path, loads: list[str], extra: tuple[str, ...] = ("insert", "top_cup")) -> pd.DataFrame:
+    df = pd.read_csv(root / "timeline" / "target_loads.csv", usecols=["load_id", "start", "end", *extra])
     df = df[df.load_id.isin(loads)].copy()
     df["start"], df["end"] = _central_col(df.start), _central_col(df.end)
     return df.reset_index(drop=True)
@@ -119,6 +125,17 @@ def magnet_fills(root: Path) -> pd.DataFrame:
                      usecols=["fill_id", "start", "end", "logbook_entries"])
     df["start"], df["end"] = _central_col(df.start), _central_col(df.end)
     return df
+
+
+def te_periods(root: Path) -> pd.DataFrame:
+    """TE (thermal-equilibrium) measurement periods from the sibling's logbook timeline:
+    start, end (Central), confidence (stated/inferred), evidence."""
+    df = pd.read_csv(root / "timeline" / "state_timeline.csv")
+    df = df[(df.field == "pol_state") & (df.value == "te_measurement")]
+    out = pd.DataFrame({c: _central_col(df[f"{c}_central"].str.replace(r" C[DS]T$", "", regex=True))
+                        for c in ("start", "end")})
+    out["confidence"], out["evidence"] = df.confidence.values, df.evidence.values
+    return out.dropna(subset=["start", "end"]).sort_values("start").reset_index(drop=True)
 
 
 _EXPORT = r"""
