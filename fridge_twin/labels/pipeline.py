@@ -85,7 +85,7 @@ def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params
     lo, hi = ld.start.min() - pad, ld.end.max() + pad
     entries = entries[(entries.date >= lo) & (entries.date <= hi)]
     events = pd.concat([fills[["fill_id", "start", "end"]],
-                        non_fills[non_fills.kind.isin(["stall", "no_response", "blip", "boiloff_transition"])]
+                        non_fills[non_fills.kind.isin(["stall", "no_response", "blip", "boiloff_transition", "production_kick"])]
                         .rename(columns={"non_fill_id": "fill_id"})[["fill_id", "start", "end"]],
                         boil.rename(columns={"boiloff_id": "fill_id"})[["fill_id", "start", "end"]]]
                        ).sort_values("start").reset_index(drop=True)
@@ -180,6 +180,13 @@ def find_ambiguous(lab: Labels, p: Params) -> pd.DataFrame:
             f"On {r.start:%b %d} 2024 between {r.start:%H:%M} and {r.end:%H:%M} the run/bypass valves were "
             f"opened ({r.max_run_turns}/{r.max_bypass_turns} turns) but no liquid reached the nose. Was this a "
             "failed fridge fill (fill stall), or something else?")
+    nf = lab.non_fills
+    for r in nf[(nf.kind == "production_kick") & (nf.logbook_ids != "")].itertuples():
+        add(r.non_fill_id, "production_kick_logged_as_fill", f"{r.non_fill_id} {r.load} {_t(r.start)}-{r.end:%H:%M}",
+            f"{r.reason}; the logbook mentions it ({r.logbook_ids})",
+            f"{r.logbook_ids} around {_t(r.start)} (2024): in production, the run valve was raised from the "
+            f"continuous feed to {r.max_run_turns} turns for {r.duration_min} min with the nose already at 100%. "
+            "Was this logged as a fridge fill, and is it the same operation as a hold-mode top-up?")
     for r in lab.boiloff.itertuples():
         if "nose_never_dry" in r.flags:
             add(r.boiloff_id, "boiloff_nose_not_dry", f"{r.boiloff_id} {r.load} {_t(r.start)}-{r.end:%H:%M}",

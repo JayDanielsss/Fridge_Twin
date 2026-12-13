@@ -81,3 +81,8 @@ def test_review_plots_are_written_and_review_csv_keeps_verdicts(lab, tmp_path):
     _write_review(pdir, ev[ev.id.isin(["N011"])])            # F047 had a verdict, so it is kept
     kept = pd.read_csv(pdir / "review.csv", dtype=str, keep_default_na=False).set_index("id")
     assert kept.loc["F047", "verdict"] == "ok" and "no longer labelled" in kept.loc["F047", "kind"]
+    # ids are renumbered when labels change: the verdict follows the event's start time
+    renumbered = ev[ev.id.isin(["F047", "N011"])].assign(id=lambda d: d.id.map({"F047": "F046", "N011": "N010"}))
+    _write_review(pdir, renumbered)
+    moved = pd.read_csv(pdir / "review.csv", dtype=str, keep_default_na=False).set_index("id")
+    assert moved.loc["F046", "verdict"] == "ok" and "F047" not in moved.index

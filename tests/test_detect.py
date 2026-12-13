@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -75,6 +76,39 @@ def test_production_feed_is_not_a_fill():
     res = detect(f)
     assert res.fills.empty
     assert res.non_fills.iloc[0].kind == "production_feed"
+
+
+def _production(f, start="2024-06-17 01:00", end="2024-06-17 03:59"):
+    win = f.loc[T(start):T(end)].index
+    f.loc[win, "rv"] = 0.5
+    f.loc[win, "pump"] = "boosters"
+    f.loc[win, "nose"] = 100.0
+    f.loc[win, "ap_top"] = 1495.0
+    f.loc[win, "hx_bot"] = 1450.0
+    return f
+
+
+def test_production_kick_is_not_a_fill():
+    """Jun 13 2024 16:50 / 17:25: on top of the 0.5-turn feed, the run valve is kicked to 3 turns for
+    ~2 min after Heat-Ex Bottom goes dry; it comes back wet. Excluded from fills for now."""
+    f = _production(hold_frame())
+    f.loc[T("2024-06-17 02:00"):T("2024-06-17 02:03"), "hx_bot"] = 1240.0
+    f.loc[T("2024-06-17 02:02"):T("2024-06-17 02:03"), "rv"] = 3.0
+    res = detect(f)
+    assert res.fills.empty
+    kick = res.non_fills[res.non_fills.kind == "production_kick"]
+    assert len(kick) == 1 and kick.iloc[0].start == T("2024-06-17 02:02")
+    assert "production kick" in kick.iloc[0].reason
+
+
+def test_longer_production_opening_that_fills_the_nose_is_still_a_fill():
+    f = _production(hold_frame())
+    win = f.loc[T("2024-06-17 02:00"):T("2024-06-17 02:17")].index
+    f.loc[win, "rv"] = 3.0
+    f.loc[win, "nose"] = np.minimum(100.0, np.linspace(40.0, 130.0, len(win)))
+    f.loc[T("2024-06-17 01:30"):T("2024-06-17 01:59"), "nose"] = 40.0
+    res = detect(f)
+    assert len(res.fills) == 1 and res.fills.iloc[0]["mode"] == "production"
 
 
 def test_params_are_overridable():
