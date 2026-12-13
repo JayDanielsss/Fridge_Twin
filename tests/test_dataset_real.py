@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from fridge_twin import sources as S
+from fridge_twin.dataset.adapter import GROUPS
 
 try:
     ROOT = S.data_root()
@@ -46,7 +47,7 @@ def test_columns_prefixed_and_documented(built):
     out, _, train, _ = built
     cols = pd.read_csv(out / "columns.csv")
     assert set(train.columns) == set(cols.name)
-    assert all(c.split("__")[0] in ("act", "ctx", "obs", "phys", "lbl") for c in train.columns)
+    assert all(c.split("__")[0] in GROUPS for c in train.columns)
 
 
 def test_every_episode_minute_has_a_setpoint(built):

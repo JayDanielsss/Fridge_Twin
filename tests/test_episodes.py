@@ -95,7 +95,7 @@ def _frame(a, b):
     return idx, pd.DataFrame(index=idx, data=dict(pump="backing", p_fridge=600.0, nose=80.0, rv=0.0))
 
 
-def test_a_boiloff_stretch_with_no_hold_fill_is_a_boiloff_episode_with_its_refill():
+def test_a_boiloff_stretch_with_no_hold_fill_is_a_boiloff_episode_with_its_fill():
     """Like B04 (Jul 7 2024): hold with no fill until the nose dries, boil-off cooling with the boosters on,
     then a cold fill straight after it."""
     idx, f = _frame("2024-07-06 20:00", "2024-07-07 23:59")
@@ -109,7 +109,7 @@ def test_a_boiloff_stretch_with_no_hold_fill_is_a_boiloff_episode_with_its_refil
     e = ep.iloc[0]
     assert e.episode_type == "boiloff" and e.boiloff_ids == "B04" and e.fill_ids == "F089"
     assert e.start == idx[0] and e.end >= T("2024-07-07 20:25")
-    # boosters on outside the boil-off and its refill is still production
+    # boosters on outside the boil-off and its fill is still production
     assert ex[ex.reason == "production"].start.tolist() == [T("2024-07-07 20:26")]
 
 

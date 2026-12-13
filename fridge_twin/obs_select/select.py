@@ -8,15 +8,15 @@ import numpy as np
 import pandas as pd
 
 from .analysis import PCAResult
-from .data import INSERT_CHANNELS, MUST_KEEP, NEVER_KEEP, RESISTORS_BY_HEIGHT, FitData
+from .data import INSERT_CHANNELS, MUST_KEEP, RESISTORS_BY_HEIGHT, FitData, never_keep_reason
 
 PRIORITY_CSV = Path(__file__).with_name("priority.csv")
 COLUMNS = ["channel", "cluster_id", "kept", "reason", "max_abs_corr_with", "corr_value", "top_pc_loading"]
 
 NAMED_CHECKS: list[tuple[str, str, str]] = [
     ("Fridge/1000 vs Fridge/100", "obs__fridge_1000_torr", "obs__fridge_100_torr"),
-    ("Fridge/1000 vs derived K", "obs__fridge_1000_torr", "obs__fridge_t_k"),
-    ("Fridge/100 vs derived K", "obs__fridge_100_torr", "obs__fridge_t_k"),
+    ("Fridge/1000 vs derived K", "obs__fridge_1000_torr", "der__fridge_t_k"),
+    ("Fridge/100 vs derived K", "obs__fridge_100_torr", "der__fridge_t_k"),
     ("Main Return #1 vs #2", "obs__main_return_1_psi", "obs__main_return_2_psi"),
     ("Run Valve vs RV Pot", "act__rv_cmd_turns", "act__rv_pos_turns"),
     ("Bypass Valve vs BV Pot", "act__bv_cmd_turns", "act__bv_pos_turns"),
@@ -49,7 +49,7 @@ def select(fit: FitData, corr: pd.DataFrame, clusters: pd.Series, pca: PCAResult
         if musts:
             keep = musts
         else:
-            eligible = [c for c in members if c not in NEVER_KEEP and c not in excluded]
+            eligible = [c for c in members if not never_keep_reason(c) and c not in excluded]
             keep = [min(eligible, key=lambda c: (rank.get(c, np.inf), -top[c]))] if eligible else []
         for c in members:
             if c in keep and c in MUST_KEEP:
@@ -57,8 +57,8 @@ def select(fit: FitData, corr: pd.DataFrame, clusters: pd.Series, pca: PCAResult
                 reason = "must-keep" + (f" (shares cluster {cid} with {', '.join(others)})" if others else "")
             elif c in keep:
                 reason = "kept (singleton)" if len(members) == 1 else f"kept (representative of cluster {cid})"
-            elif c in NEVER_KEEP:
-                reason = NEVER_KEEP[c]
+            elif never_keep_reason(c):
+                reason = never_keep_reason(c)
             elif c in excluded:
                 reason = f"excluded: {excluded[c]}"
             elif keep:

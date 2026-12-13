@@ -25,7 +25,7 @@ KNOWN_ISSUES = [
     "**Insert 5** (`obs__insert_5_ohm`) reads open: a known bad channel.",
     "**Heat-Ex Top** was unstable in May 2024; that is before these loads, but check it before trusting it.",
     "**Fridge/100** (`obs__fridge_100_torr`) saturates at ~125 Torr; above 100 Torr use Fridge/1000. "
-    "`obs__fridge_t_k` does this switch.",
+    "`der__fridge_t_k` does this switch.",
     "**Cernox 7/8 and Insert 1-8** exist only on the production insert. They are blanked (NaN) in L06 "
     "(calibration insert), where they read 0 or open.",
     "**Polarization in L06** is noise (empty cups, at most 0.8%).",
@@ -113,7 +113,7 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         f"from `{data_root}` (read-only). Times are US Central on a 1-minute grid; every minute of each load "
         "is a row, gaps are NaN.\n",
         "Split (fixed, never by time): **train** = L06 + L07, **test** = L08. Filter with `lbl__mode` and "
-        "`lbl__episode_id`. Column groups: `act__` actions, `ctx__` replayed context, `obs__` candidate "
+        "`lbl__episode_id`. Column groups: `act__` actions, `ctx__` replayed context, `der__` derived (never an observation), `obs__` candidate "
         "observations, `phys__` physics observables (not agent observations in phase 1), `lbl__` labels.\n",
         "## Loads\n", _md(loads),
         "## Counts per split\n", _md(split_counts),
@@ -179,7 +179,7 @@ def write_plots(frames: dict[str, pd.DataFrame], out: Path) -> list[Path]:
             Patch(color=TE_COLOR, alpha=0.4, label="TE measurement (logbook)")]
         ax1.legend(handles=handles, loc="upper right", fontsize=8, frameon=False, ncol=5)
         ax1.set_title(f"{load}: fridge pressure and inferred GV-bypass set point", loc="left", color=INK)
-        ax2.plot(idx, g.obs__fridge_t_k, color=INK2, lw=0.6, label="bath temperature (ITS-90 of pressure)")
+        ax2.plot(idx, g.der__fridge_t_k, color=INK2, lw=0.6, label="bath temperature (ITS-90 of pressure)")
         ax2.plot(idx, g.ctx__temp_setpoint_k, color=INK, lw=1.5, label="inferred temperature setpoint")
         ax2.set_ylabel("K")
         ax2.legend(loc="upper right", fontsize=8, frameon=False, ncol=2)

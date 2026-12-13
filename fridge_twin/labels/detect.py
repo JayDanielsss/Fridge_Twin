@@ -19,7 +19,8 @@ Rules (thresholds in `Params`):
    when the GV bypass opens, so a rise alone is not liquid). Otherwise it is a **blip** (<= `blip_max_minutes`) or a **stall**.
 5. A fill starting from a dry nose (<= `dry_nose_pct`) is a **cold fill**, otherwise a **top-up**.
    Target reached: Heat-Ex Top / Heat-Ex Bottom crossing `wet_ohm` by `settle_min` after the close.
-   A top-up reaching Heat-Ex Top is an **overshoot**; a cold fill reaching it is by design.
+   A top-up reaching Heat-Ex Top is an **overfill** (liquid past Heat-Ex Bottom is only seen when it reaches
+   Heat-Ex Top, the next sensor up); a cold fill reaching it is by design.
 6. **Production kick** (excluded from fills for now): in production, with the nose full and the valve
    already open on the continuous feed, the run valve is kicked up for <= `kick_max_minutes` (bypass
    below `kick_max_bypass_turns`), usually right after Heat-Ex Bottom goes dry. It is a non-fill even
@@ -59,7 +60,7 @@ class Params:
     settle_min: int = 10
     nose_fault_ap_ohm: float = 1080.0
     dry_search_h: float = 6.0
-    refill_search_h: float = 12.0
+    next_fill_search_h: float = 12.0
     kick_max_minutes: int = 3
     kick_max_bypass_turns: float = 0.5
 
@@ -73,10 +74,10 @@ class Detection:
 
 
 FILL_COLUMNS = ["start", "end", "type", "mode", "duration_min", "nose_start_pct", "nose_end_pct",
-                "max_run_turns", "max_bypass_turns", "reached_target", "overshoot", "flags"]
+                "max_run_turns", "max_bypass_turns", "reached_target", "overfill", "flags"]
 NON_FILL_COLUMNS = ["start", "end", "kind", "mode", "duration_min", "max_run_turns",
                     "max_bypass_turns", "nose_start_pct", "nose_end_pct", "reason"]
-BOILOFF_COLUMNS = ["start", "end", "duration_h", "nose_dry_start", "nose_dry_end", "refilled_at",
+BOILOFF_COLUMNS = ["start", "end", "duration_h", "nose_dry_start", "nose_dry_end", "next_fill_at",
                    "min_sep_slm", "max_run_turns", "max_bypass_turns", "flags"]
 
 
@@ -252,7 +253,7 @@ def _describe(f: pd.DataFrame, nose: pd.Series, a, b, p: Params) -> dict:
                 nose_start_pct=round(float(n0), 1) if pd.notna(n0) else np.nan,
                 nose_end_pct=round(float(n1), 1) if pd.notna(n1) else np.nan,
                 max_run_turns=_turns(x.rv), max_bypass_turns=_turns(x.bv),
-                reached_target=target, overshoot=bool(ftype == "top_up" and target == "heatex_top"),
+                reached_target=target, overfill=bool(ftype == "top_up" and target == "heatex_top"),
                 flags=";".join(flags),
                 nose_rise=(n1 if pd.notna(n1) else 0) - (n0 if pd.notna(n0) else 0),
                 hxbot_rise=(hb_max - hb0) if pd.notna(hb0) and pd.notna(hb_max) and hb_max >= p.wet_ohm
@@ -267,15 +268,15 @@ def _boiloff_table(f, nose, bo_ivs, fills: pd.DataFrame, p: Params) -> pd.DataFr
         x = _span(f, a, b)
         lo = a - pd.Timedelta(hours=p.dry_search_h)
         near = [(s, e) for s, e in dry_runs if s <= b and e >= lo]   # dry spells overlapping [lo, b]
-        refill = fills[(fills.start >= a) & (fills.start <= b + pd.Timedelta(hours=p.refill_search_h))]
+        next_fill = fills[(fills.start >= a) & (fills.start <= b + pd.Timedelta(hours=p.next_fill_search_h))]
         flags = []
         if not near:
             flags.append("nose_never_dry")
-            refill = refill.iloc[:0]
+            next_fill = next_fill.iloc[:0]
         rows.append(dict(start=a, end=b, duration_h=round(((b - a) / MIN + 1) / 60, 2),
                          nose_dry_start=near[0][0] if near else pd.NaT,
                          nose_dry_end=(near[-1][1] + MIN) if near else pd.NaT,
-                         refilled_at=refill.start.iloc[0] if len(refill) else pd.NaT,
+                         next_fill_at=next_fill.start.iloc[0] if len(next_fill) else pd.NaT,
                          min_sep_slm=round(float(x.sep_flow.min()), 1),
                          max_run_turns=_turns(x.rv), max_bypass_turns=_turns(x.bv),
                          flags=";".join(flags)))

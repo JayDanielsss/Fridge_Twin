@@ -101,7 +101,7 @@ def _hours(a, b) -> float:
 def _boiloff_minutes(index: pd.DatetimeIndex, boiloff: pd.DataFrame, fills: pd.DataFrame,
                      p: EpisodeParams) -> pd.Series:
     """Boil-off cooling minutes, plus a fill that starts within `merge_min` of a boil-off interval's end
-    (the refill that ends the recovery)."""
+    (the fill that ends the recovery)."""
     m = pd.Series(False, index=index)
     for r in boiloff.itertuples():
         m.loc[r.start:r.end] = True

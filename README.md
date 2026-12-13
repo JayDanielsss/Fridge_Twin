@@ -40,7 +40,7 @@ verdicts in `plots/review.csv`; regenerating keeps them.
 ```
 
 Writes `train.parquet` (L06 + L07) and `test.parquet` (L08): every minute of each load, US Central, with
-column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate observations), `phys__`
+column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate observations), `der__` (derived from them, e.g. bath temperature; never an observation), `phys__`
 (polarization, TE periods, Cernox) and `lbl__` (fills, episodes, mode from #1). Also `columns.csv` (units and
 sources), `setpoint_segments.csv` (inferred GV-bypass mode, pressure set point and temperature setpoint, with
 confidence), `plots/setpoint_<load>.png` and `data_card.md` (counts per split, missing data, known bad channels).

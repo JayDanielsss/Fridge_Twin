@@ -62,7 +62,7 @@ def events(lab) -> pd.DataFrame:
                          load=r.load, logbook_ids=r.logbook_ids,
                          summary=f"{r.type.replace('_', '-')} {r.mode}, nose {r.nose_start_pct:.0f}->"
                                  f"{r.nose_end_pct:.0f}%, run/bypass {r.max_run_turns}/{r.max_bypass_turns} turns, "
-                                 f"target {r.reached_target}{', OVERSHOOT' if r.overshoot else ''}{lhe}, "
+                                 f"target {r.reached_target}{', OVERFILL' if r.overfill else ''}{lhe}, "
                                  f"{r.confidence}"))
     nf = lab.non_fills[lab.non_fills.kind.isin(REVIEW_KINDS)]
     for r in nf.itertuples():

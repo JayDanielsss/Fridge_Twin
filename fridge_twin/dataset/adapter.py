@@ -15,7 +15,7 @@ import pandas as pd
 
 from .. import sources as S
 
-GROUPS = ("act", "ctx", "obs", "phys", "lbl")
+GROUPS = ("act", "ctx", "obs", "der", "phys", "lbl")   # der: derived from obs channels, never an observation
 
 
 @dataclass(frozen=True)

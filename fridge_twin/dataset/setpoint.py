@@ -204,7 +204,7 @@ def infer(p1000: pd.Series, p100: pd.Series, gvb: pd.Series, suspended: pd.Serie
     per["ctx__temp_setpoint_k"] = pick("temp_setpoint_k").astype(float)
     per["ctx__temp_setpoint_conf"] = np.where(own, pick("confidence"), np.where(has, "carried", "none"))
     per["ctx__temp_setpoint_suspended"] = sus
-    per["obs__fridge_t_k"] = its90_t(pr.to_numpy(float))
+    per["der__fridge_t_k"] = its90_t(pr.to_numpy(float))
     segments = seg_df
     segments.insert(0, "segment_id", [f"S{i + 1:03d}" for i in range(len(segments))])
     return per, segments

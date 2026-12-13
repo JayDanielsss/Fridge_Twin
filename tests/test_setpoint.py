@@ -78,7 +78,7 @@ def test_no_nan_setpoint_when_any_segment_exists():
 def test_fridge_t_uses_100_torr_gauge_below_100():
     p, g = _pid(120, 30, 0.2)
     per, _ = _run(p, g)
-    assert per.obs__fridge_t_k.iloc[50] == pytest.approx(2.09, abs=0.02)
+    assert per.der__fridge_t_k.iloc[50] == pytest.approx(2.09, abs=0.02)
 
 
 def test_short_flip_is_absorbed():

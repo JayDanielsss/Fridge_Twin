@@ -12,7 +12,7 @@ from .pipeline import Labels
 
 TIME_FMT = "%Y-%m-%d %H:%M"
 FILL_TABLE = ["fill_id", "load", "type", "mode", "start", "end", "duration_min", "nose_start_pct",
-              "nose_end_pct", "max_run_turns", "max_bypass_turns", "reached_target", "overshoot",
+              "nose_end_pct", "max_run_turns", "max_bypass_turns", "reached_target", "overfill",
               "operator_lhe_drawn_L", "lhe_method", "magnet_slope_pre_L_per_h", "magnet_slope_post_L_per_h",
               "magnet_fill_ids", "logbook_ids", "confidence", "episode_id", "flags"]
 
@@ -66,7 +66,7 @@ def _counts(lab: Labels) -> pd.DataFrame:
             "cold fills (hold)": int((hold.type == "cold_fill").sum()),
             "top-ups (production)": int(((x["mode"] == "production") & (x.type == "top_up")).sum()),
             "cold fills (production)": int(((x["mode"] == "production") & (x.type == "cold_fill")).sum()),
-            "overshoots": int(x.overshoot.sum()),
+            "overfills": int(x.overfill.sum()),
             "fills in episodes": int((x.episode_id != "").sum()),
             "boil-off intervals": int((lab.boiloff.load == l.load_id).sum()),
             "episodes": len(ep),
@@ -126,15 +126,16 @@ def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root
         _md(_checks(lab)),
         "## Fills\n",
         _md(f[["fill_id", "load", "type", "mode", "start", "end", "nose_start_pct", "nose_end_pct",
-               "max_run_turns", "max_bypass_turns", "reached_target", "overshoot", "operator_lhe_drawn_L",
+               "max_run_turns", "max_bypass_turns", "reached_target", "overfill", "operator_lhe_drawn_L",
                "logbook_ids", "confidence", "episode_id"]]),
-        "Cold fills that reach Heat-Ex Top do so by design (`overshoot` is False); a top-up that reaches "
-        "Heat-Ex Top is flagged as an overshoot.\n",
+        "Cold fills that reach Heat-Ex Top do so by design (`overfill` is False); a top-up that reaches "
+        "Heat-Ex Top is flagged as an overfill: liquid past a top-up's target (Heat-Ex Bottom) is only seen when it "
+        "reaches Heat-Ex Top, the next sensor up.\n",
         "## Boil-off cooling\n",
         _md(lab.boiloff[["boiloff_id", "load", "start", "end", "duration_h", "nose_dry_start", "nose_dry_end",
-                         "refilled_at", "min_sep_slm", "logbook_ids", "flags"]]),
+                         "next_fill_at", "min_sep_slm", "logbook_ids", "flags"]]),
         "`nose_dry_start`/`nose_dry_end`: the dry spell (nose <= 1%, or the probe reading 100% while the "
-        "resistors say dry) overlapping the interval or the 6 h before it. `refilled_at`: the first fill "
+        "resistors say dry) overlapping the interval or the 6 h before it. `next_fill_at`: the first fill "
         "after it went dry.\n",
         "## Episodes\n",
         _md(lab.episodes.drop(columns="over_max_reason")),

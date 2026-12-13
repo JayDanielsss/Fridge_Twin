@@ -23,9 +23,10 @@ MUST_KEEP: tuple[str, ...] = (
 
 INSERT_CHANNELS: tuple[str, ...] = tuple(f"obs__insert_{i}_ohm" for i in range(1, 9))
 
-# Fitted so the redundancy checks can see them, never kept.
+# Fitted so the redundancy checks can see them, never kept. Derived (`der__`) columns are never kept either.
+DERIVED_PREFIX = "der__"
+DERIVED_REASON = "derived, not a DAQ channel"
 NEVER_KEEP: dict[str, str] = {
-    "obs__fridge_t_k": "derived, not a DAQ channel",
     "act__rv_cmd_turns": "command, pot position kept",
     "act__bv_cmd_turns": "command, pot position kept",
 }
@@ -71,9 +72,16 @@ def fit_rows(df: pd.DataFrame) -> pd.Series:
     return (hold | fill) & ~fault
 
 
+def never_keep_reason(c: str) -> str | None:
+    """Why a fitted channel can never be an observation, or None."""
+    return DERIVED_REASON if c.startswith(DERIVED_PREFIX) else NEVER_KEEP.get(c)
+
+
 def candidates(df: pd.DataFrame) -> list[str]:
+    """obs__ channels (no inserts), the act__ valve channels, and der__ columns (fitted for the checks only)."""
     obs = [c for c in df.columns if c.startswith("obs__") and c not in INSERT_CHANNELS]
-    return obs + [c for c in ACT_CANDIDATES if c in df.columns]
+    der = [c for c in df.columns if c.startswith(DERIVED_PREFIX)]
+    return obs + [c for c in ACT_CANDIDATES if c in df.columns] + der
 
 
 def build_fit_data(df: pd.DataFrame) -> FitData:
