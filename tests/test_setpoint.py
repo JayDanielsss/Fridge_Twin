@@ -137,3 +137,24 @@ def test_slow_drift_on_a_pumped_plateau_is_still_a_plateau():
     per, seg = _run(np.linspace(0.39, 0.34, n), np.full(n, 0.058))
     assert (seg.confidence == "low").all()
     assert (per.ctx__temp_setpoint_conf == "low").mean() > 0.9
+
+
+def test_hold_that_ends_in_a_pump_down_is_still_a_hold():
+    """Jul 3 2024: PID at 600 Torr (ECL #6080) until operators pumped the fridge down at ~06:24."""
+    p1, g1 = _pid(50, 600, 20)
+    p2 = np.r_[np.linspace(600, 11, 5), np.linspace(11, 30, 12)]
+    g2 = 0.017 + 0.002 * np.sin(np.arange(17) / 3.0)
+    per, seg = _run(np.r_[p1, p2], np.r_[g1, g2])
+    pid = seg[seg["mode"] == "pid"]
+    assert len(pid) == 1 and pid.confidence.iloc[0] != "transition"
+    assert pid.p_setpoint_torr.iloc[0] in (590, 600)
+    assert per.act__gvb_p_setpoint_torr.iloc[5:45].isin([590, 600]).all()
+
+
+def test_dry_nose_marks_setpoint_confidence_dry():
+    from fridge_twin.dataset.setpoint import mark_dry
+    idx = _idx(4)
+    conf = pd.Series(["low", "high", "carried", "none"], idx)
+    nose = pd.Series([0.5, 0.9, -3.0, 0.0], idx)
+    assert list(mark_dry(conf, nose)) == ["dry", "dry", "dry", "none"]
+    assert list(mark_dry(conf, pd.Series([50, np.nan, 2.0, 0], idx))) == ["low", "high", "carried", "none"]

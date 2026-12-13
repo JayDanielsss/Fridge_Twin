@@ -11,7 +11,7 @@ from ..labels.pipeline import Labels, build as build_labels
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
 from .minute_labels import minute_labels, nose_stale
-from .setpoint import SetpointParams, infer
+from .setpoint import SetpointParams, infer, mark_dry
 
 SPLITS = {"train": ("L06", "L07"), "test": ("L08",)}
 
@@ -26,11 +26,11 @@ DERIVED: list[ChannelSpec] = [
     _c("ctx__insert", "", "timeline:target_loads", "insert type (production / calibration)"),
     _c("ctx__top_cup", "", "timeline:target_loads", "top-cup material"),
     _c("ctx__temp_setpoint_k", "K", "derived:setpoint", "inferred temperature setpoint (ITS-90 of the pressure plateau)"),
-    _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried / none"),
+    _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried / dry (nose <= 1 %) / none"),
     _c("ctx__temp_setpoint_suspended", "bool", "derived:labels", "minute inside a fill (setpoint suspended)"),
     _c("obs__fridge_t_k", "K", "derived:its90", "nose bath temperature from fridge pressure via ITS-90 He-4"),
-    _c("phys__te_measurement", "bool", "timeline:state_timeline", "TE measurement in progress (logbook)"),
-    _c("phys__te_confidence", "", "timeline:state_timeline", "TE period timing: stated / inferred"),
+    _c("phys__te_measurement", "bool", "timeline:state_timeline", "fridge held for a TE measurement (logbook-confirmed list te_periods.csv, else timeline)"),
+    _c("phys__te_confidence", "", "timeline:state_timeline", "TE window source: logbook (times in an entry) / data (window from data around a logged TE) / timeline confidence"),
     _c("lbl__split", "", "derived:split", "train (L06, L07) or test (L08)"),
     _c("lbl__mode", "", "labels:#1", "fridge mode: boiloff / production / pump_off / no_data / hold"),
     _c("lbl__episode_id", "", "labels:#1", "episode id"),
@@ -69,6 +69,7 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
     per, segs = infer(f.obs__fridge_1000_torr, f.obs__fridge_100_torr, f.act__gvb_pos_turns,
                       pd.Series(lbl.lbl__fill_id.notna().to_numpy(), idx), sp)
     f = pd.concat([f, per], axis=1)
+    f["ctx__temp_setpoint_conf"] = mark_dry(f.ctx__temp_setpoint_conf, f.obs__nose_lhe_pct)
     f["act__sep_setpoint_slm"] = src.separator_setpoints().reindex(idx)
     f["ctx__pump_state"] = pump
     f["ctx__gate_valve_open"] = pump.eq("boosters")

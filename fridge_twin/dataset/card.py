@@ -33,6 +33,9 @@ KNOWN_ISSUES = [
     "**Temperature setpoint** is inferred (no set point is logged); see the confidence breakdown. Below "
     f"{SCALE_MIN} K the ITS-90 He-4 scale is extrapolated (down to 1.0 K). In a dry fridge the pressure is "
     "not a bath temperature: check `obs__nose_lhe_pct` and `lbl__mode`.",
+    "**TE periods** come from `fridge_twin/dataset/te_periods.csv`, checked against the logbook RAG: the "
+    "sibling timeline's inferred windows were hours off on Jun 12, Jul 1 and Jul 2. The Jun 26 TE could not "
+    "be placed (the timeline's window was a T1/hold at 100 Torr), so it is not marked.",
     "**Nose-probe staleness** (`lbl__nose_level_stale`) is inferred from exactly flat readings; the probe's "
     "CONT/HOLD mode is not recorded.",
 ]
@@ -97,7 +100,7 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "GV-bypass mode is inferred from its motion (PID = moving, manual = frozen); PID set points are "
         "fridge-pressure plateaus, converted to K with ITS-90 He-4. Confidence: `high` (PID, long, quiet), "
         "`medium` (PID, short or noisy), `low` (manual plateau), `carried` (fills, gaps, transitions: the "
-        "last segment carried forward), `none` (no usable segment in the load). Ramps are listed in the segments "
+        "last segment carried forward), `dry` (nose level <= 1 %: the pressure is not a bath temperature; value kept), `none` (no usable segment in the load). Ramps are listed in the segments "
         "as `transition` but never used. Spread is 1.4826 x MAD. Segments are in `setpoint_segments.csv`; plots in `plots/`.\n",
         "Share of minutes by confidence (%):\n", _md(conf),
         "Segments:\n", _md(seg_summary),

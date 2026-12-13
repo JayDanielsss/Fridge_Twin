@@ -87,3 +87,14 @@ def test_data_card_and_plots(built):
         assert s in card, s
     for load in ("L06", "L07", "L08"):
         assert (out / "plots" / f"setpoint_{load}.png").exists()
+
+
+def test_dry_l06_night_is_marked_dry(built):
+    _, _, train, _ = built
+    assert train.loc[pd.Timestamp("2024-06-06 03:00", tz="America/Chicago"), "ctx__temp_setpoint_conf"] == "dry"
+
+
+def test_jul3_600_torr_hold_is_used(built):
+    _, _, _, test = built
+    w = test.loc[pd.Timestamp("2024-07-03 05:40", tz="America/Chicago"):pd.Timestamp("2024-07-03 06:15", tz="America/Chicago")]
+    assert w.act__gvb_p_setpoint_torr.isin([590, 600]).all()

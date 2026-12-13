@@ -80,6 +80,15 @@ RAW_CHANNELS: list[ChannelSpec] = [
 PRODUCTION_INSERT_ONLY = ["phys__cernox7_k", "phys__cernox8_k", *[f"obs__insert_{i}_ohm" for i in range(1, 9)]]
 
 
+CONFIRMED_TE_SPAN = (S.central("2024-06-05 15:21"), S.central("2024-07-08 14:04"))  # L06 start - L08 end
+
+
+def confirmed_te_periods() -> pd.DataFrame:
+    df = pd.read_csv(Path(__file__).with_name("te_periods.csv"))
+    df["start"], df["end"] = df.start.map(S.central), df.end.map(S.central)
+    return df
+
+
 class Source(Protocol):
     def loads(self, ids: list[str]) -> pd.DataFrame: ...          # load_id, start, end, insert, top_cup
     def raw(self, load: pd.Series) -> pd.DataFrame: ...           # RAW_CHANNELS columns, load minutes
@@ -119,4 +128,11 @@ class SpinQuest2024:
         return S.magnet_fills(self.root)
 
     def te_periods(self) -> pd.DataFrame:
-        return S.te_periods(self.root)
+        """TE holds: the logbook-confirmed list (`te_periods.csv`, checked against the ELOG RAG) inside its
+        span, the sibling timeline outside it. The timeline's 'inferred' TE windows assume 1 h and some are
+        hours off (Jun 12, Jul 1, Jul 2); its Jun 26 window was a T1/hold at 100 Torr, and the Jun 26 TE
+        could not be placed, so it is left out."""
+        cur = confirmed_te_periods()
+        tl = S.te_periods(self.root)
+        outside = (tl.end < CONFIRMED_TE_SPAN[0]) | (tl.start > CONFIRMED_TE_SPAN[1])
+        return pd.concat([tl[outside], cur], ignore_index=True).sort_values("start").reset_index(drop=True)

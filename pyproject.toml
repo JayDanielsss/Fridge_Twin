@@ -17,6 +17,7 @@ include = ["fridge_twin*"]
 
 [tool.setuptools.package-data]
 "fridge_twin.labels" = ["*.csv"]
+"fridge_twin.dataset" = ["*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

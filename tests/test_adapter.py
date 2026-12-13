@@ -50,3 +50,23 @@ def test_l07_keeps_cernox_and_polarization():
     f = src.raw(src.loads(["L07"]).iloc[0])
     assert f["phys__cernox7_k"].notna().mean() > 0.5
     assert f["phys__polarization_pct"].notna().sum() > 100
+
+
+def T(s):
+    return pd.Timestamp(s, tz="America/Chicago")
+
+
+def _in_te(te, t):
+    return ((te.start <= T(t)) & (te.end >= T(t))).any()
+
+
+@needs_store
+def test_te_periods_use_logbook_confirmed_times():
+    te = SpinQuest2024(ROOT).te_periods()
+    assert _in_te(te, "2024-06-12 19:46") and _in_te(te, "2024-06-12 20:21")
+    assert not _in_te(te, "2024-06-12 16:00")         # the timeline's guessed window
+    assert _in_te(te, "2024-07-02 15:45") and not _in_te(te, "2024-07-02 17:30")
+    assert _in_te(te, "2024-07-01 15:14") and _in_te(te, "2024-07-01 18:55")
+    assert not _in_te(te, "2024-06-26 20:30")         # a T1/hold at 100 Torr, not a TE
+    assert _in_te(te, "2024-06-28 16:30")
+    assert te.evidence.str.len().gt(0).all()

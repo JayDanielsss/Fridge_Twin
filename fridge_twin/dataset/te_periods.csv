@@ -1,0 +1,9 @@
+start,end,confidence,evidence
+2024-06-12 19:30,2024-06-12 20:30,data,"TE CH9 ~19:46 and CH7 ~20:21 (NMR event times, ELOG #1181 #1183 #1184); fridge held at ~22.0 Torr (1.98 K) by the GV-bypass PID 19:30-20:30 (data). Timeline guessed 15:49-16:49."
+2024-06-21 01:20,2024-06-21 01:43,logbook,"TE at 01:33 (timeline, stated); ~23.47 Torr under PID; GV bypass 'Fully Opened' for microwaves at 01:43 (ECL #5731)."
+2024-06-25 19:00,2024-06-25 20:10,data,"PID set 'to stabilize the temperature ... for TE' (ECL #5841); ~23.48 Torr 19:00-~20:10, then the bypass opened (data). TE ~20:08 (timeline, stated)."
+2024-06-28 15:43,2024-06-28 19:04,logbook,"'Gate Valve Bypass: Auto ON, Set point = 23.48 Torr' from 15:44 (ECL #5924); disturbed 17:20-17:55 by the switch to persistent mode; no new calibration constant (ECL #5935)."
+2024-07-01 15:00,2024-07-01 18:10,data,"TE CH7 ~15:14 at ~23.1-23.4 Torr under PID, average 1.999 K (ECL #6026); GV bypass fixed open 18:10-18:30 (data). Timeline guessed 19:17-20:17."
+2024-07-01 18:40,2024-07-01 19:10,data,"TE CH9 ~18:53-19:00 at 23.47 Torr under PID, average 2.000 K (ECL #6026)."
+2024-07-02 15:30,2024-07-02 15:50,logbook,"TE CH9 ~15:42-15:47 at ~2.08 Torr, average 1.396773 K, GV bypass closed (pumped, not PID) (ECL #6060). Timeline guessed 16:59-17:59."
+2024-07-03 23:10,2024-07-03 23:55,logbook,"TE CH9 ~23:22-23:27, CH7 ~23:41-23:46 at '2.0K (23.48 torr)' (ECL #6102, #6106)."
