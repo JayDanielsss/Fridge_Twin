@@ -1,0 +1,88 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from fridge_twin.dataset.setpoint import SetpointParams, infer
+
+RNG = np.random.default_rng(0)
+
+
+def _idx(n, start="2024-06-16 00:00"):
+    return pd.date_range(pd.Timestamp(start, tz="America/Chicago"), periods=n, freq="1min")
+
+
+def _pid(n, level, noise):
+    gvb = 0.017 + 0.002 * np.sin(np.arange(n) / 3.0)
+    p = level + noise * RNG.standard_normal(n)
+    return p, gvb
+
+
+def _run(p, gvb, suspended=None):
+    idx = _idx(len(p))
+    p = pd.Series(p, idx)
+    p100 = p.clip(upper=125.23)
+    sus = pd.Series(False, idx) if suspended is None else pd.Series(suspended, idx)
+    return infer(p, p100, pd.Series(gvb, idx), sus)
+
+
+def test_pid_steps():
+    p1, g1 = _pid(360, 600, 20)
+    p2, g2 = _pid(180, 30, 0.5)
+    per, seg = _run(np.r_[p1, p2], np.r_[g1, g2])
+    pid = seg[seg["mode"] == "pid"]
+    assert list(pid.p_setpoint_torr) == [600, 30]
+    assert list(pid.confidence) == ["high", "high"]
+    assert per.ctx__temp_setpoint_k.iloc[100] == pytest.approx(3.980, abs=0.01)
+    assert per.ctx__temp_setpoint_k.iloc[-30] == pytest.approx(2.09, abs=0.01)
+    assert (per.act__gvb_mode.iloc[10:350] == "pid").all()
+
+
+def test_frozen_gvb_is_manual():
+    n = 120
+    per, seg = _run(1.6 + 0.005 * RNG.standard_normal(n), np.full(n, 0.058))
+    assert (per.act__gvb_mode == "manual").all()
+    assert (per.ctx__temp_setpoint_conf == "low").all()
+    assert per.ctx__temp_setpoint_k.iloc[60] == pytest.approx(1.350, abs=0.005)
+    assert per.act__gvb_p_setpoint_torr.isna().all()
+
+
+def test_fill_minutes_are_carried_and_suspended():
+    p, g = _pid(360, 600, 20)
+    sus = np.zeros(360, bool)
+    sus[200:220] = True
+    p[200:220] = 1200
+    per, _ = _run(p, g, sus)
+    w = per.iloc[200:220]
+    assert w.ctx__temp_setpoint_suspended.all()
+    assert (w.ctx__temp_setpoint_conf == "carried").all()
+    assert w.ctx__temp_setpoint_k.round(3).nunique() == 1
+    assert w.ctx__temp_setpoint_k.iloc[0] == pytest.approx(per.ctx__temp_setpoint_k.iloc[150])
+
+
+def test_load_starting_in_gap():
+    p, g = _pid(300, 600, 20)
+    p[:40], g[:40] = np.nan, np.nan
+    per, _ = _run(p, g)
+    head = per.iloc[:40]
+    assert (head.act__gvb_mode == "unknown").all()
+    assert head.ctx__temp_setpoint_k.notna().all() and (head.ctx__temp_setpoint_conf == "carried").all()
+
+
+def test_no_nan_setpoint_when_any_segment_exists():
+    p1, g1 = _pid(200, 600, 20)
+    p2 = np.full(100, np.nan)
+    per, _ = _run(np.r_[p1, p2], np.r_[g1, p2])
+    assert per.ctx__temp_setpoint_k.notna().all()
+
+
+def test_fridge_t_uses_100_torr_gauge_below_100():
+    p, g = _pid(120, 30, 0.2)
+    per, _ = _run(p, g)
+    assert per.obs__fridge_t_k.iloc[50] == pytest.approx(2.09, abs=0.02)
+
+
+def test_short_flip_is_absorbed():
+    p, g = _pid(300, 600, 20)
+    g[150:153] = g[149]   # 3-min frozen blip inside PID
+    per, _ = _run(p, g)
+    assert (per.act__gvb_mode.iloc[20:280] == "pid").all()
