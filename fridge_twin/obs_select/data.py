@@ -42,7 +42,10 @@ RESISTORS_BY_HEIGHT: tuple[str, ...] = tuple(f"obs__{n}_ohm" for n in (
 ))
 
 
-# Only scales that span decades get a log; valve positions and flows stay linear.
+# Only positive scales that span more than a decade get a log; valve positions and flows stay linear. Narrower
+# than the design spec's "log10 for every resistor and pressure, clipped to > 0" (ADR-0003): a channel spanning
+# less than a decade gains nothing from a log, and clipping a gauge that reads <= 0 (offset at vacuum) would make
+# huge negative outliers that dominate the z-scores. Spearman is unaffected; only Pearson and the PCA see it.
 LOG_UNITS: tuple[str, ...] = ("_torr", "_psi", "_ohm")
 
 

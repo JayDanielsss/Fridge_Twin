@@ -42,11 +42,8 @@ def _saturation_text(fit: FitData) -> str | None:
     if "obs__fridge_1000_torr" in hi and len(hi):
         q = hi["obs__fridge_1000_torr"].quantile([0.0, 0.5, 1.0]).round(0)
         rng = f" (Fridge/1000 reads {q.iloc[0]:.0f}-{q.iloc[2]:.0f} Torr there, median {q.iloc[1]:.0f})"
-    both = "obs__fridge_1000_torr" in MUST_KEEP
     tail = ("Both gauges are must-keeps (Jay, 2026-12-13): together they cover the full range of fridge "
-            "pressure and so of bath temperature." if both else
-            f"With Fridge/1000 dropped as redundant, the agent cannot see fridge pressure above {SAT:g} Torr. "
-            "**Decision for Jay**: keep Fridge/1000 as well, or accept the blind range.")
+            "pressure and so of bath temperature.")
     return f"Fridge/100 is saturated at {SAT:g} Torr in {sat:.1f} % of fit minutes{rng}. {tail}"
 
 
