@@ -171,3 +171,12 @@ def test_label_counts_per_split_and_test_only():
     assert t.loc["lbl__fill_type = cold_fill", "train_minutes"] == 1
     assert t.loc["lbl__nose_level_fault", "test_events"] == 2 and t.loc["lbl__nose_level_fault", "test_only"]
     assert not t.loc["lbl__fill_id", "test_only"]
+
+
+def test_test_only_labels_carry_a_reason():
+    from fridge_twin.dataset.card import label_counts
+    d = pd.DataFrame(dict(lbl__split=["train", "test", "test"], lbl__mode="hold",
+                          lbl__nose_level_fault=[False, True, False], lbl__new_flag=[False, True, False]))
+    t = label_counts(d).set_index("label")
+    assert "ADR-0005" in t.loc["lbl__nose_level_fault", "why_test_only"]
+    assert t.loc["lbl__new_flag", "why_test_only"] == "no reason recorded"

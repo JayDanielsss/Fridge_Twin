@@ -86,6 +86,20 @@ def mode_minutes(d: pd.DataFrame) -> pd.DataFrame:
     return t.reindex(list(MODES), fill_value=0).rename_axis("mode").rename_axis(None, axis=1)
 
 
+# Why a label fires only in the test load (L08). A new test-only label shows "no reason recorded" until added.
+TEST_ONLY_REASONS = {
+    "lbl__episode_type = boiloff": "the only boil-off with no hold fill around it is B04 (Jul 7, L08); L07's "
+                                   "boil-offs sit inside hold episodes (hold+boiloff)",
+    "lbl__excluded_reason = fragment": "L08 switches between hold and production often (27 production windows vs "
+                                       "7 in train), leaving short stretches",
+    "lbl__excluded_reason = no_pump_data": "the pump-stack study has no state for three short L08 windows",
+    "lbl__excluded_reason = partial_fill": "only L08 has stretches opening or closing inside a fill (quench, "
+                                           "production and gap edges)",
+    "lbl__nose_level_stale": "the probe was in CONT throughout L06+L07; HOLD only in L08 (ADR-0005)",
+    "lbl__nose_level_fault": "the false-full reading happened only Jul 6-7 2024 (L08) (ADR-0005)",
+}
+
+
 def label_counts(d: pd.DataFrame) -> pd.DataFrame:
     """How often each label fires per split: minutes, and events (distinct ids, or runs of a flag). Labels with a
     few values get one row per value. `test_only` marks a label that never fires in train."""
@@ -110,7 +124,9 @@ def label_counts(d: pd.DataFrame) -> pd.DataFrame:
         t[c] = t[c].astype(int)
     if "train_minutes" in t and "test_minutes" in t:
         t["test_only"] = (t.train_minutes == 0) & (t.test_minutes > 0)
-    order = ["label"] + [f"{s}_{k}" for s in ("train", "test") for k in ("minutes", "events")] + ["test_only"]
+        t["why_test_only"] = [TEST_ONLY_REASONS.get(n, "no reason recorded") if o else ""
+                              for n, o in zip(t.label, t.test_only)]
+    order = ["label"] + [f"{s}_{k}" for s in ("train", "test") for k in ("minutes", "events")] + ["test_only", "why_test_only"]
     return t[[c for c in order if c in t]]
 
 
