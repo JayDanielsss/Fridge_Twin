@@ -17,7 +17,7 @@ SPLITS = {"train": ("L06", "L07"), "test": ("L08",)}
 
 DERIVED: list[ChannelSpec] = [
     _c("act__gvb_mode", "", "derived:setpoint", "GV bypass mode inferred from its motion: pid / manual / unknown"),
-    _c("act__gvb_p_setpoint_torr", "Torr", "derived:setpoint", "inferred GV-bypass PID pressure set point (NaN unless pid)"),
+    _c("act__gvb_p_setpoint_torr", "Torr", "derived:setpoint", "inferred GV-bypass PID pressure set point (NaN unless pid); NOT causal: a label only"),
     _c("act__sep_setpoint_slm", "slm", "study:Separator_study", "separator flow set point inferred from flow plateaus"),
     _c("ctx__pump_state", "", "study:Pump_Stack_Study", "pump stack: backing / boosters / off / no data"),
     _c("ctx__gate_valve_open", "bool", "derived:pump_state", "gate valve open, inferred from boosters on (no GV channel)"),
@@ -25,7 +25,7 @@ DERIVED: list[ChannelSpec] = [
     _c("ctx__load", "", "timeline:target_loads", "target load id"),
     _c("ctx__insert", "", "timeline:target_loads", "insert type (production / calibration)"),
     _c("ctx__top_cup", "", "timeline:target_loads", "top-cup material"),
-    _c("ctx__temp_setpoint_k", "K", "derived:setpoint", "inferred temperature setpoint (ITS-90 of the pressure plateau)"),
+    _c("ctx__temp_setpoint_k", "K", "derived:setpoint", "inferred temperature setpoint (ITS-90 of the pressure plateau); NOT causal: uses pressure after t, a label only"),
     _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried / dry (nose <= 1 % or a false full reading) / none"),
     _c("ctx__temp_setpoint_suspended", "bool", "derived:labels", "minute inside a fill (setpoint suspended)"),
     _c("der__fridge_t_k", "K", "derived:its90", "nose bath temperature from fridge pressure via ITS-90 He-4"),

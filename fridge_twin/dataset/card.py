@@ -135,6 +135,10 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "`medium` (PID, short or noisy), `low` (manual plateau), `carried` (fills, gaps, transitions: the "
         "last segment carried forward), `dry` (nose level <= 1 %: the pressure is not a bath temperature; value kept), `none` (no usable segment in the load). Ramps are listed in the segments "
         "as `transition` but never used. Spread is 1.4826 x MAD. Segments are in `setpoint_segments.csv`; plots in `plots/`.\n",
+        "**Not causal.** The set point at minute t uses whole-segment medians, centred rolling windows and a "
+        "backward fill, so it depends on pressure after t. `ctx__temp_setpoint_k`, `ctx__temp_setpoint_conf` and "
+        "`act__gvb_p_setpoint_torr` are labels for analysis: do not feed them to a twin or a policy as "
+        "observations or replayed context (#5).\n",
         "Share of minutes by confidence (%):\n", _md(conf),
         "Segments:\n", _md(seg_summary),
         f"`SetpointParams`: `{params.as_dict()}`\n",

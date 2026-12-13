@@ -166,3 +166,20 @@ def test_nose_fault_minutes_are_dry():
     conf = pd.Series(["high", "high"], idx)
     out = mark_dry(conf, pd.Series([100.0, 100.0], idx), fault=pd.Series([True, False], idx))
     assert list(out) == ["dry", "high"]
+
+
+def test_rounding_steps_come_from_the_params():
+    from fridge_twin.dataset.setpoint import round_setpoint
+    p = SetpointParams()
+    assert [round_setpoint(x, p) for x in (604.0, 37.74, 2.04)] == [600.0, 37.5, 2.0]
+    coarse = SetpointParams(round_steps=((50.0, 5.0), (0.0, 0.1)))
+    assert [round_setpoint(x, coarse) for x in (604.0, 37.74)] == [605.0, 37.7]
+    assert "round_steps" in p.as_dict()
+
+
+def test_shift_floor_comes_from_the_params():
+    from fridge_twin.dataset.setpoint import _tol
+    p = SetpointParams()
+    assert _tol(100.0, p) == pytest.approx(max(p.shift_rel * 100, p.shift_abs_torr))
+    assert _tol(1.0, p) == pytest.approx(max(p.shift_rel * 1.0, p.shift_abs_low_torr))
+    assert _tol(1.0, SetpointParams(shift_abs_low_torr=0.2)) == pytest.approx(0.2)
