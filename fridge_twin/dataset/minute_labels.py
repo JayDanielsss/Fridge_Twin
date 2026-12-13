@@ -6,6 +6,7 @@ one kind (episodes, fills, non-fills, boil-off) never share a minute; `_paint` r
 `lbl__mode` (`MODES`), first match wins:
     excluded     inside a quench, atmosphere or data-gap exclusion (`EXCLUDED_REASONS`): not normal operation
     boiloff      boil-off cooling
+    vapour_cooling  a warm fridge cooled with vapour (valve cracked, no liquid) before a fill
     production   boosters on
     pump_off     pump stack off (e.g. the Jun 18 / Jun 20 LCW shutdowns)
     no_data      pump-stack state unknown
@@ -22,7 +23,7 @@ import pandas as pd
 from ..labels.detect import Params
 from ..util import in_intervals, run_lengths
 
-MODES = ("hold", "production", "boiloff", "pump_off", "excluded", "no_data")
+MODES = ("hold", "production", "boiloff", "vapour_cooling", "pump_off", "excluded", "no_data")
 EXCLUDED_REASONS = ("quench", "atm_window", "data_gap")
 # Source (ADR-0005, train split only): in L06+L07 the nose level is never flat for more than 5 min mid-range
 # (CONT), and the probe's HOLD updates come ~30 min apart, so flat runs last up to ~29 min. Any window from 6 to
@@ -66,8 +67,9 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
     ex = lab.exclusions[lab.exclusions.reason.isin(EXCLUDED_REASONS)]
     excluded = in_intervals(index, ex.start, ex.end)
     out["lbl__mode"] = np.select(
-        [excluded, out.lbl__boiloff_id.notna(), p.eq("boosters"), p.eq("off"), p.eq("no data")],
-        ["excluded", "boiloff", "production", "pump_off", "no_data"], default="hold")
+        [excluded, out.lbl__boiloff_id.notna(), out.lbl__non_fill_kind.eq("vapour_cooling"), p.eq("boosters"),
+         p.eq("off"), p.eq("no data")],
+        ["excluded", "boiloff", "vapour_cooling", "production", "pump_off", "no_data"], default="hold")
     return out
 
 

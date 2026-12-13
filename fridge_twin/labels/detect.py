@@ -25,7 +25,13 @@ Rules (thresholds in `Params`):
    `wet_ohm` is also Heat-Ex Bottom's threshold for minutes with no bath temperature.
    A top-up reaching Heat-Ex Top is an **overfill** (liquid past Heat-Ex Bottom is only seen when it reaches
    Heat-Ex Top, the next sensor up); a cold fill reaching it is by design.
-6. **Production kick** (excluded from fills for now): in production, with the nose full and the valve
+6. **Vapour cooling** (a mode, not part of the fill; Jay, 2026-12-13): a fill whose opening starts from a dry nose
+   (<= `dry_nose_pct`) with the valve below `feed_max_turns` for at least `vapour_min_minutes` with no liquid, then opens wide (run or
+   bypass >= `feed_max_turns`) and the liquid arrives, is split. The fill starts at the last time the valve
+   opened wide before the liquid arrived; the time before is a `vapour_cooling` non-fill. Example: Jun 6 2024,
+   run valve cracked 09:04-20:10 to cool a warm, empty fridge ("just kept cold with vapours", ECL #5427),
+   then the bypass opened and the nose filled in ~14 min.
+7. **Production kick** (excluded from fills for now): in production, with the nose full and the valve
    already open on the continuous feed, the run valve is kicked up for <= `kick_max_minutes` (bypass
    below `kick_max_bypass_turns`), usually right after Heat-Ex Bottom goes dry. It is a non-fill even
    though Heat-Ex Bottom comes back wet (e.g. Jun 13 2024 16:50 and 17:25).
@@ -76,6 +82,7 @@ class Params:
     long_fill_min: int = 120              # ... and long_fill above this one
     boiloff_dry_pct: float = 1.0          # the nose counts as dry (for a boil-off's dry spell) at or below this
     boiloff_dry_merge_min: int = 10       # dry spells this close are one
+    vapour_min_minutes: int = 60          # a slow, liquid-free lead-in at least this long is vapour cooling
 
 
 @dataclass
@@ -83,7 +90,7 @@ class Detection:
     fills: pd.DataFrame
     non_fills: pd.DataFrame
     boiloff: pd.DataFrame
-    minute_mode: pd.Series = field(repr=False)   # per minute: closed / fill / boiloff / production_feed / non_fill
+    minute_mode: pd.Series = field(repr=False)   # per minute: closed / fill / boiloff / vapour_cooling / production_feed / non_fill
 
 
 FILL_COLUMNS = ["start", "end", "type", "mode", "duration_min", "nose_start_pct", "nose_end_pct",
@@ -175,6 +182,20 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
             kind, reason = "feed", (f"continuous feed: valve at most {top:.2f} turns for {dur} min "
                                     "with the nose already full (no fill target)")
         elif nose_rise >= p.arrival_nose_rise or hxbot_rise >= p.arrival_hxbot_rise:
+            c = _vapour_cooling_end(f, nose, valve, a, b, p)
+            if c is not None:
+                v = _span(f, a, c - MIN)
+                non_fills.append(dict(
+                    start=a, end=c - MIN, kind="vapour_cooling", mode=row["mode"],
+                    duration_min=int((c - a) / MIN), max_run_turns=_turns(v.rv), max_bypass_turns=_turns(v.bv),
+                    nose_start_pct=row["nose_start_pct"], nose_end_pct=_first(nose.loc[a:c - MIN][::-1]),
+                    reason=(f"vapour cooling: valve at most {max(_turns(v.rv), _turns(v.bv)):.2f} turns for "
+                            f"{int((c - a) / MIN)} min with no liquid, before the valve opened wide at {c:%H:%M} "
+                            "and the fill began")))
+                mode.loc[a:c - MIN] = "vapour_cooling"
+                row = _describe(f, nose, c, b, p)
+                row.pop("nose_rise"), row.pop("hxbot_rise")
+                a = c
             mode.loc[a:b] = "fill"
             fills.append(row)
             continue
@@ -216,6 +237,29 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
     nf_df = pd.DataFrame(non_fills, columns=NON_FILL_COLUMNS).sort_values("start").reset_index(drop=True)
     bo_df = _boiloff_table(f, nose, bo_ivs, fills_df, p)
     return Detection(fills_df, nf_df, bo_df, mode)
+
+
+def _vapour_cooling_end(f: pd.DataFrame, nose: pd.Series, valve: pd.Series, a, b, p: Params):
+    """Start of the real fill inside the opening [a, b] if it began with vapour cooling (rule 6), else None."""
+    n0 = nose.loc[a - 3 * MIN:a + MIN].min()
+    if pd.notna(n0) and n0 > p.dry_nose_pct:
+        return None   # liquid already in the nose: a slow feed, not cooling an empty fridge
+    n0 = 0.0 if pd.isna(n0) else n0
+    hb0 = f["hx_bot"].loc[a - 2 * MIN:a].median()
+    x = f.loc[a:b]
+    liquid = (nose.loc[a:b] >= n0 + p.arrival_nose_rise) | (
+        (x["hx_bot_wet_margin"] >= 0) & (x["hx_bot"] - hb0 >= p.arrival_hxbot_rise))
+    if not liquid.any():
+        return None
+    arrival = liquid.idxmax()
+    wide = valve.loc[a:arrival] >= p.feed_max_turns
+    ups = wide.index[wide & ~wide.shift(1, fill_value=False)]
+    if not len(ups):
+        return None
+    c = ups[-1]
+    if (c - a) / MIN < p.vapour_min_minutes:
+        return None
+    return c
 
 
 def _describe(f: pd.DataFrame, nose: pd.Series, a, b, p: Params) -> dict:

@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from fridge_twin.labels.detect import Params, detect
-from tests.synthetic import add_blip, add_boiloff, add_top_up, hold_frame
+from tests.synthetic import add_blip, add_boiloff, add_top_up, add_vapour_cooling_then_fill, hold_frame
 
 
 def T(s):
@@ -126,3 +126,41 @@ def test_a_production_kick_inside_the_feed_splits_the_feed_interval():
     nf = detect(f).non_fills.sort_values("start")
     assert (nf.start.iloc[1:].to_numpy() > nf.end.iloc[:-1].to_numpy()).all()
     assert list(nf.kind) == ["production_feed", "production_kick", "production_feed"]
+
+
+def test_vapour_cooling_before_a_fill_is_split_off_as_a_non_fill():
+    # Jun 6 2024 (F001): run valve cracked 09:04-20:10 to cool a warm fridge with vapour, then the bypass
+    # opened and the nose filled in ~14 min. Vapour cooling is not a fill (Jay, 2026-12-13).
+    f = add_vapour_cooling_then_fill(hold_frame(hours=8), "2024-06-17 01:00", hours=5, fill_minutes=15)
+    res = detect(f)
+    assert len(res.fills) == 1
+    fill = res.fills.iloc[0]
+    assert fill.start == T("2024-06-17 06:00")
+    assert fill.end == T("2024-06-17 06:14")
+    assert fill.type == "cold_fill"
+    assert fill.reached_target == "heatex_top"
+    vc = res.non_fills[res.non_fills.kind == "vapour_cooling"]
+    assert len(vc) == 1
+    assert vc.iloc[0].start == T("2024-06-17 01:00")
+    assert vc.iloc[0].end == T("2024-06-17 05:59")
+    assert (res.minute_mode.loc[T("2024-06-17 03:00")]) == "vapour_cooling"
+    assert (res.minute_mode.loc[T("2024-06-17 06:05")]) == "fill"
+
+
+def test_a_fill_whose_liquid_arrives_late_after_a_wide_opening_is_not_split():
+    # valve opened wide from the start: the wait for liquid is part of the fill
+    f = add_top_up(hold_frame(), "2024-06-17 01:23", minutes=18, nose_from=31.0)
+    f.loc[T("2024-06-17 01:23"):T("2024-06-17 01:30"), "nose"] = 31.0
+    res = detect(f)
+    assert res.fills.iloc[0].start == T("2024-06-17 01:23")
+    assert not (res.non_fills.kind == "vapour_cooling").any()
+
+
+def test_a_slow_lead_in_with_the_nose_already_full_is_not_vapour_cooling():
+    # F064 (Jun 28 2024): valve cracked for ~90 min with the nose at 100 %, then opened wide
+    f = add_top_up(hold_frame(), "2024-06-17 03:00", minutes=18, nose_from=100.0)
+    f.loc[T("2024-06-17 01:30"):T("2024-06-17 02:59"), "rv"] = 0.6
+    f.loc[T("2024-06-17 01:00"):T("2024-06-17 02:59"), "nose"] = 100.0
+    f.loc[T("2024-06-17 01:00"):T("2024-06-17 02:59"), "ap_top"] = 1460.0
+    res = detect(f)
+    assert not (res.non_fills.kind == "vapour_cooling").any()

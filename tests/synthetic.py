@@ -78,3 +78,26 @@ def add_boiloff(f: pd.DataFrame, start: str, hours=3.0, then_fill=True) -> pd.Da
         f.loc[win[-2:], "hx_top"] = 1420.0
         f.loc[f.index > r1, "nose"] = 100.0
     return f
+
+
+def add_vapour_cooling_then_fill(f: pd.DataFrame, start: str, hours=5.0, fill_minutes=15) -> pd.DataFrame:
+    """Like Jun 6 2024 (F001): a warm, empty fridge cooled for hours with the run valve cracked (~0.5-0.8 turns,
+    a brief 1.36 at the start) and the bypass shut, no liquid; then the bypass opens to 3 turns and the nose
+    fills in minutes."""
+    s = pd.Timestamp(start).tz_localize(CENTRAL)
+    r0 = s + pd.Timedelta(hours=hours)
+    r1 = r0 + pd.Timedelta(minutes=fill_minutes - 1)
+    f.loc[:, "nose"] = 0.0
+    f.loc[:, ["ap_top", "hx_bot", "hx_top"]] = 1020.0
+    f.loc[s:r0 - pd.Timedelta(minutes=1), "rv"] = np.linspace(0.85, 0.45, len(f.loc[s:r0 - pd.Timedelta(minutes=1)]))
+    f.loc[s:s + pd.Timedelta(minutes=2), "rv"] = 1.36
+    f.loc[s:r1, "sep_flow"] = 20.6
+    win = f.loc[r0:r1].index
+    f.loc[win, "rv"] = 0.3
+    f.loc[win, "bv"] = 3.0
+    f.loc[win, "nose"] = np.minimum(100.0, np.linspace(0, 140, len(win)))
+    f.loc[win, "ap_top"] = 1450.0
+    f.loc[win[-3:], "hx_bot"] = 1420.0
+    f.loc[win[-2:], "hx_top"] = 1420.0
+    f.loc[f.index > r1, "nose"] = 100.0
+    return f
