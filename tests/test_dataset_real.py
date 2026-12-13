@@ -77,3 +77,13 @@ def test_partial_build_writes_only_train(tmp_path):
     paths = build_dataset(ROOT, ["L07"], tmp_path, cache_dir=CACHE)
     assert (tmp_path / "train.parquet").exists() and not (tmp_path / "test.parquet").exists()
     assert "test" not in paths
+
+
+def test_data_card_and_plots(built):
+    out, paths, _, _ = built
+    card = (out / "data_card.md").read_text()
+    for s in ("Insert 5", "train", "test", "| L06", "| L07", "| L08", "Missing data", "SetpointParams",
+              "cold_fill"):
+        assert s in card, s
+    for load in ("L06", "L07", "L08"):
+        assert (out / "plots" / f"setpoint_{load}.png").exists()

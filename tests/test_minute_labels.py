@@ -52,12 +52,15 @@ def test_mode_priority():
     pump = PUMP.copy()
     pump[T("2024-06-17 05:00"):T("2024-06-17 06:00")] = "boosters"
     pump[T("2024-06-17 20:00"):T("2024-06-17 20:10")] = "no data"
+    pump[T("2024-06-17 22:00"):T("2024-06-17 22:10")] = "off"
     lab = _lab(boiloff=pd.DataFrame(dict(boiloff_id=["B01"], start=[T("2024-06-17 14:00")], end=[T("2024-06-17 15:00")])),
                exclusions=pd.DataFrame(dict(start=[T("2024-06-17 14:30")], end=[T("2024-06-17 14:40")],
                                             reason=["atm_window"])))
     out = minute_labels(IDX, lab, pump)
     m = out.lbl__mode
-    assert m[T("2024-06-17 14:35")] == "excluded" and out.lbl__excluded_reason[T("2024-06-17 14:35")] == "atm_window"
+    # an exclusion (outside an episode) is not a fridge mode: it stays in lbl__excluded_reason
+    assert m[T("2024-06-17 14:35")] == "boiloff" and out.lbl__excluded_reason[T("2024-06-17 14:35")] == "atm_window"
+    assert m[T("2024-06-17 22:05")] == "pump_off"
     assert m[T("2024-06-17 14:10")] == "boiloff"
     assert m[T("2024-06-17 05:30")] == "production"
     assert m[T("2024-06-17 20:05")] == "no_data"

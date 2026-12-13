@@ -6,7 +6,10 @@
 2. Inside each PID or manual run, fill minutes (setpoint suspended) are masked and a centred rolling median
    of fridge pressure is followed; a new segment starts when it moves by more than
    max(`shift_rel` x level, `shift_abs_torr`) and stays there for `min_segment_min`.
-3. A segment's set point is the median pressure, rounded (5 Torr above 50 Torr, 0.1 Torr below); the
+   Consecutive segments of the same mode whose levels are within that tolerance are merged (a fill or a
+   short gap does not start a new plateau).
+3. A segment's set point is the median pressure, rounded (10 Torr above 100, 0.5 Torr above 10, else
+   0.1 Torr); the
    temperature setpoint is its ITS-90 He-4 temperature. PID segments are `high` confidence when they last
    `high_min_h` and their residual std is within `high_rel_std` of the set point, else `medium`; manual
    plateaus are `low` (what the operator settled on, no set point logged).
@@ -70,7 +73,11 @@ def gvb_mode(gvb: pd.Series, p: SetpointParams) -> np.ndarray:
 
 
 def _round_sp(x: float) -> float:
-    return float(round(x / 5) * 5) if x > 50 else round(float(x), 1)
+    if x > 100:
+        return float(round(x / 10) * 10)
+    if x > 10:
+        return round(x * 2) / 2
+    return round(float(x), 1)
 
 
 def _tol(ref: float, p: SetpointParams) -> float:
@@ -109,30 +116,38 @@ def infer(p1000: pd.Series, p100: pd.Series, gvb: pd.Series, suspended: pd.Serie
     sp_torr = np.full(len(idx), np.nan)
     temp = np.full(len(idx), np.nan)
     conf = np.full(len(idx), None, dtype=object)
-    segs = []
+    pieces = []  # [mode, minute indices]
     for s, e, m in _runs(mode):
         if m == "unknown":
             continue
         for a, b in _split(pv_all[s:e], params):
-            a, b = s + a, s + b
-            vals = pv_all[a:b]
-            ok = ~np.isnan(vals)
-            if ok.sum() < params.min_segment_min:
+            sel = np.arange(s + a, s + b)
+            sel = sel[~np.isnan(pv_all[sel])]
+            if len(sel) < params.min_segment_min:
                 continue
-            sp = _round_sp(np.median(vals[ok]))
-            t = float(its90_t(sp))
-            resid = float(np.std(vals[ok] - sp))
-            if m == "pid":
-                high = ok.sum() >= params.high_min_h * 60 and resid <= params.high_rel_std * sp
-                c = "high" if high else "medium"
+            level = float(np.median(pv_all[sel]))
+            if pieces and pieces[-1][0] == m and abs(level - pieces[-1][2]) <= _tol(pieces[-1][2], params):
+                merged = np.r_[pieces[-1][1], sel]
+                pieces[-1] = [m, merged, float(np.median(pv_all[merged]))]
             else:
-                c = "low"
-            sel = np.arange(a, b)[ok]
+                pieces.append([m, sel, level])
+
+    segs = []
+    for m, sel, level in pieces:
+        sp = _round_sp(level)
+        t = float(its90_t(sp))
+        resid = float(np.std(pv_all[sel] - sp))
+        if m == "pid":
+            high = len(sel) >= params.high_min_h * 60 and resid <= params.high_rel_std * sp
+            c = "high" if high else "medium"
+        else:
+            c = "low"
+        if np.isfinite(t):
             temp[sel], conf[sel] = t, c
-            if m == "pid":
-                sp_torr[sel] = sp
-            segs.append(dict(start=idx[a], end=idx[b - 1], mode=m, p_setpoint_torr=sp, temp_setpoint_k=t,
-                             confidence=c, n_minutes=int(ok.sum()), resid_std_torr=round(resid, 3)))
+        if m == "pid":
+            sp_torr[sel] = sp
+        segs.append(dict(start=idx[sel[0]], end=idx[sel[-1]], mode=m, p_setpoint_torr=sp, temp_setpoint_k=t,
+                         confidence=c, n_minutes=len(sel), resid_std_torr=round(resid, 3)))
 
     per = pd.DataFrame(index=idx)
     per["act__gvb_mode"] = mode

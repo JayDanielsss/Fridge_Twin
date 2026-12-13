@@ -1,0 +1,158 @@
+"""Data card (Markdown) and set-point plots for the episode dataset."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.dates as mdates  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from matplotlib.patches import Patch  # noqa: E402
+
+from .vapour import SCALE_MIN  # noqa: E402
+
+INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
+MODE_COLORS = {"pid": "#257de0", "manual": "#f47230", "unknown": "#9c9c9c"}
+TE_COLOR = "#008a17"
+
+KNOWN_ISSUES = [
+    "**Insert 5** (`obs__insert_5_ohm`) reads open: a known bad channel.",
+    "**Heat-Ex Top** was unstable in May 2024; that is before these loads, but check it before trusting it.",
+    "**Fridge/100** (`obs__fridge_100_torr`) saturates at ~125 Torr; above 100 Torr use Fridge/1000. "
+    "`obs__fridge_t_k` does this switch.",
+    "**Cernox 7/8 and Insert 1-8** exist only on the production insert. They are blanked (NaN) in L06 "
+    "(calibration insert), where they read 0 or open.",
+    "**Polarization in L06** is noise (empty cups, at most 0.8%).",
+    "**Pump-stack state, gate valve, separator set point** are inferred by the sibling studies; the gate valve "
+    "has no channel and is taken as open when the boosters are on.",
+    "**Temperature setpoint** is inferred (no set point is logged); see the confidence breakdown. Below "
+    f"{SCALE_MIN} K the ITS-90 He-4 scale is extrapolated (down to 1.0 K). In a dry fridge the pressure is "
+    "not a bath temperature: check `obs__nose_lhe_pct` and `lbl__mode`.",
+    "**Nose-probe staleness** (`lbl__nose_level_stale`) is inferred from exactly flat readings; the probe's "
+    "CONT/HOLD mode is not recorded.",
+]
+
+
+def _md(df: pd.DataFrame) -> str:
+    df = df.reset_index() if df.index.name or not isinstance(df.index, pd.RangeIndex) else df
+    head = "| " + " | ".join(map(str, df.columns)) + " |"
+    sep = "|" + "---|" * len(df.columns)
+    rows = ["| " + " | ".join("" if pd.isna(v) else str(v) for v in r) + " |" for r in df.itertuples(index=False)]
+    return "\n".join([head, sep, *rows]) + "\n"
+
+
+def _per_load(d: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for load, g in d.groupby("ctx__load"):
+        hours = (g.lbl__mode.value_counts() / 60).round(1)
+        fills = g.drop_duplicates("lbl__fill_id").dropna(subset=["lbl__fill_id"]).lbl__fill_type.value_counts()
+        te_on = g.phys__te_measurement.to_numpy(int)
+        te = int(np.sum(np.diff(np.r_[0, te_on]) == 1))
+        rows.append({"load": load, "split": g.lbl__split.iloc[0], "insert": g.ctx__insert.iloc[0],
+                     "minutes": len(g), "start": f"{g.index[0]:%Y-%m-%d %H:%M}", "end": f"{g.index[-1]:%Y-%m-%d %H:%M}",
+                     **{f"h_{m}": hours.get(m, 0.0) for m in ("hold", "production", "boiloff", "pump_off", "no_data")},
+                     "h_in_episodes": round(g.lbl__episode_id.notna().sum() / 60, 1),
+                     "episodes": g.lbl__episode_id.nunique(), "top_up": fills.get("top_up", 0),
+                     "cold_fill": fills.get("cold_fill", 0), "boiloff_intervals": g.lbl__boiloff_id.nunique(),
+                     "te_periods": int(te), "cernox7_%": round(100 * g.phys__cernox7_k.notna().mean(), 1)})
+    return pd.DataFrame(rows)
+
+
+def _missing(d: pd.DataFrame, columns: pd.DataFrame) -> pd.DataFrame:
+    miss = d.isna().groupby(d.ctx__load).mean().T.mul(100).round(1)
+    miss.columns = [f"{c} missing %" for c in miss.columns]
+    meta = columns.set_index("name")[["group", "unit", "source"]]
+    return meta.join(miss).reset_index().rename(columns={"index": "name"})
+
+
+def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns: pd.DataFrame, out: Path,
+               argv, params, data_root: Path) -> Path:
+    d = pd.concat(frames.values()).sort_index()
+    loads = _per_load(d)
+    conf = (d.groupby("ctx__load").ctx__temp_setpoint_conf.value_counts(normalize=True).mul(100).round(1)
+            .unstack(fill_value=0.0))
+    split_counts = loads.groupby("split")[["minutes", "episodes", "top_up", "cold_fill", "boiloff_intervals",
+                                           "te_periods"]].sum()
+    seg_summary = (segments.groupby(["load", "mode", "confidence"]).n_minutes.agg(["count", "sum"])
+                   .rename(columns={"count": "segments", "sum": "minutes"}))
+    lines = [
+        "# Episode dataset: data card\n",
+        f"Generated {datetime.now():%Y-%m-%d %H:%M} by `python -m fridge_twin.dataset {' '.join(argv or [])}` "
+        f"from `{data_root}` (read-only). Times are US Central on a 1-minute grid; every minute of each load "
+        "is a row, gaps are NaN.\n",
+        "Split (fixed, never by time): **train** = L06 + L07, **test** = L08. Filter with `lbl__mode` and "
+        "`lbl__episode_id`. Column groups: `act__` actions, `ctx__` replayed context, `obs__` candidate "
+        "observations, `phys__` physics observables (not agent observations in phase 1), `lbl__` labels.\n",
+        "## Loads\n", _md(loads),
+        "## Counts per split\n", _md(split_counts),
+        "Small samples: cold fills and boil-off intervals are rare; Cernox (target temperature) exists only "
+        "with the production insert, so L07 is the only training load with it.\n",
+        "## Known bad and special channels\n", *[f"- {s}" for s in KNOWN_ISSUES], "",
+        "## Temperature setpoint\n",
+        "GV-bypass mode is inferred from its motion (PID = moving, manual = frozen); PID set points are "
+        "fridge-pressure plateaus, converted to K with ITS-90 He-4. Confidence: `high` (PID, long, quiet), "
+        "`medium` (PID, short or noisy), `low` (manual plateau), `carried` (fills, gaps, transitions: the "
+        "last value carried forward). Segments are in `setpoint_segments.csv`; plots in `plots/`.\n",
+        "Share of minutes by confidence (%):\n", _md(conf),
+        "Segments:\n", _md(seg_summary),
+        f"`SetpointParams`: `{params.as_dict()}`\n",
+        "## Missing data\n",
+        "Missing-data rate (% of load minutes) per column. Derived and label columns are NaN by design "
+        "outside their intervals.\n",
+        _md(_missing(d, columns)),
+    ]
+    path = out / "data_card.md"
+    path.write_text("\n".join(lines))
+    return path
+
+
+def _bands(ax, idx, mask, color, alpha):
+    m = np.asarray(mask, bool)
+    if not m.any():
+        return
+    edges = np.flatnonzero(np.diff(np.r_[0, m.astype(int), 0]))
+    for a, b in zip(edges[::2], edges[1::2]):
+        ax.axvspan(idx[a], idx[b - 1], color=color, alpha=alpha, lw=0)
+
+
+def write_plots(frames: dict[str, pd.DataFrame], out: Path) -> list[Path]:
+    pdir = out / "plots"
+    pdir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    d = pd.concat(frames.values()).sort_index()
+    for load, g in d.groupby("ctx__load"):
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(16, 7), sharex=True, height_ratios=[3, 2])
+        idx = g.index
+        for mode, color in MODE_COLORS.items():
+            _bands(ax1, idx, g.act__gvb_mode.eq(mode), color, 0.08)
+        _bands(ax1, idx, g.phys__te_measurement, TE_COLOR, 0.25)
+        p = g.obs__fridge_100_torr.where(g.obs__fridge_100_torr < 100, g.obs__fridge_1000_torr)
+        ax1.plot(idx, p, color=INK2, lw=0.6, label="fridge pressure")
+        ax1.plot(idx, g.act__gvb_p_setpoint_torr, color=MODE_COLORS["pid"], lw=1.8, label="inferred PID set point")
+        ax1.set_yscale("log")
+        ax1.set_ylabel("Torr")
+        handles = ax1.get_legend_handles_labels()[0] + [
+            Patch(color=MODE_COLORS["pid"], alpha=0.3, label="GV bypass: PID"),
+            Patch(color=MODE_COLORS["manual"], alpha=0.3, label="GV bypass: manual"),
+            Patch(color=TE_COLOR, alpha=0.4, label="TE measurement (logbook)")]
+        ax1.legend(handles=handles, loc="upper right", fontsize=8, frameon=False, ncol=5)
+        ax1.set_title(f"{load}: fridge pressure and inferred GV-bypass set point", loc="left", color=INK)
+        ax2.plot(idx, g.obs__fridge_t_k, color=INK2, lw=0.6, label="bath temperature (ITS-90 of pressure)")
+        ax2.plot(idx, g.ctx__temp_setpoint_k, color=INK, lw=1.5, label="inferred temperature setpoint")
+        ax2.set_ylabel("K")
+        ax2.legend(loc="upper right", fontsize=8, frameon=False, ncol=2)
+        for ax in (ax1, ax2):
+            ax.grid(color=GRID, lw=0.6)
+            ax.spines[["top", "right"]].set_visible(False)
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d", tz=idx.tz))
+        fig.tight_layout()
+        path = pdir / f"setpoint_{load}.png"
+        fig.savefig(path, dpi=110)
+        plt.close(fig)
+        paths.append(path)
+    return paths

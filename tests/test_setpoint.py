@@ -86,3 +86,17 @@ def test_short_flip_is_absorbed():
     g[150:153] = g[149]   # 3-min frozen blip inside PID
     per, _ = _run(p, g)
     assert (per.act__gvb_mode.iloc[20:280] == "pid").all()
+
+
+def test_plateaus_split_by_a_gap_merge():
+    p1, g1 = _pid(180, 600, 20)
+    gap = np.full(20, np.nan)
+    p2, g2 = _pid(180, 600, 20)
+    _, seg = _run(np.r_[p1, gap, p2], np.r_[g1, gap, g2])
+    assert len(seg) == 1 and seg.n_minutes.iloc[0] == 360
+
+
+def test_high_pressure_set_point_rounds_to_10_torr():
+    p, g = _pid(240, 597, 1)
+    _, seg = _run(p, g)
+    assert seg.p_setpoint_torr.iloc[0] == 600

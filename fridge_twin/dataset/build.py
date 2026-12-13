@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from ..labels.pipeline import Labels, build as build_labels
+from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
 from .minute_labels import minute_labels, nose_stale
 from .setpoint import SetpointParams, infer
@@ -31,14 +32,14 @@ DERIVED: list[ChannelSpec] = [
     _c("phys__te_measurement", "bool", "timeline:state_timeline", "TE measurement in progress (logbook)"),
     _c("phys__te_confidence", "", "timeline:state_timeline", "TE period timing: stated / inferred"),
     _c("lbl__split", "", "derived:split", "train (L06, L07) or test (L08)"),
-    _c("lbl__mode", "", "labels:#1", "excluded / boiloff / production / no_data / hold"),
+    _c("lbl__mode", "", "labels:#1", "fridge mode: boiloff / production / pump_off / no_data / hold"),
     _c("lbl__episode_id", "", "labels:#1", "episode id"),
     _c("lbl__fill_id", "", "labels:#1", "fill id"),
     _c("lbl__fill_type", "", "labels:#1", "top_up / cold_fill"),
     _c("lbl__fill_lhe_drawn_l", "L", "labels:#1", "operator LHe draw for the whole fill (on each of its minutes)"),
     _c("lbl__non_fill_kind", "", "labels:#1", "valve opening that was not a fill: blip / stall / feed / ..."),
     _c("lbl__boiloff_id", "", "labels:#1", "boil-off cooling interval id"),
-    _c("lbl__excluded_reason", "", "labels:#1", "why the minute is excluded (e.g. atm_window)"),
+    _c("lbl__excluded_reason", "", "labels:#1", "why the minute is outside an episode (#1 exclusions: production, quench, no_fill, atm_window, ...)"),
     _c("lbl__nose_level_stale", "bool", "derived:nose", "nose level exactly flat >= 30 min mid-range (probe in HOLD, inferred)"),
 ]
 
@@ -99,11 +100,16 @@ def build_dataset(root: Path, loads, out: Path, cache_dir: Path | None = None,
     out.mkdir(parents=True, exist_ok=True)
     paths = {}
     for split in SPLITS:
+        (out / f"{split}.parquet").unlink(missing_ok=True)
         if split in frames:
             paths[split] = out / f"{split}.parquet"
             pd.concat(frames[split]).sort_index().to_parquet(paths[split])
     paths["columns"] = out / "columns.csv"
     columns_table().to_csv(paths["columns"], index=False)
     paths["segments"] = out / "setpoint_segments.csv"
-    pd.concat(segs, ignore_index=True).to_csv(paths["segments"], index=False)
+    segments = pd.concat(segs, ignore_index=True)
+    segments.to_csv(paths["segments"], index=False)
+    merged = {k: pd.concat(v).sort_index() for k, v in frames.items()}
+    paths["card"] = write_card(merged, segments, columns_table(), out, argv, sp, root)
+    paths["plots"] = write_plots(merged, out)[0].parent
     return paths

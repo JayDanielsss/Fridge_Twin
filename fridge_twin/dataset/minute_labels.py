@@ -1,7 +1,9 @@
 """Turn #1's interval labels (fills, non-fills, boil-off, episodes, exclusions) into per-minute columns.
 
 Interval ends are inclusive. Where intervals touch (one episode ends on the minute the next starts), the
-later one wins. Mode priority: excluded > boiloff > production (boosters on) > no_data > hold.
+later one wins. `lbl__mode` is the fridge's operating mode, priority boiloff > production (boosters on) >
+pump_off > no_data > hold. #1's exclusions (production, quench, no fill, ...) say why a minute is outside an
+episode, not a mode, so they go in `lbl__excluded_reason` only.
 """
 
 from __future__ import annotations
@@ -35,8 +37,8 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
 
     p = pump.reindex(index).fillna("no data")
     out["lbl__mode"] = np.select(
-        [out.lbl__excluded_reason.notna(), out.lbl__boiloff_id.notna(), p.eq("boosters"), p.eq("no data")],
-        ["excluded", "boiloff", "production", "no_data"], default="hold")
+        [out.lbl__boiloff_id.notna(), p.eq("boosters"), p.eq("off"), p.eq("no data")],
+        ["boiloff", "production", "pump_off", "no_data"], default="hold")
     return out
 
 
