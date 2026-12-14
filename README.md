@@ -45,6 +45,10 @@ the "relabel as" list on the right changes the event's kind (fill type and mode,
 Moving the start of an unmatched logbook mention past its minute moves its end along. Anything that cannot be saved
 (e.g. a start after the end), and bad values read back from `review.csv`, are shown in red under the status line.
 For events flagged "needs confirmation", the RAG question and its cached answer are shown under the plot.
+A "Label definitions" window pops up next to it (and comes back with `d` or its button): what each id letter means
+(F fill, N non-fill valve opening, B boil-off cooling, M logbook mention, E episode; N001 is the first non-fill) and a
+definition of every label kind, with the detector's thresholds. The window lays itself out in points on every resize,
+so no text overlaps at any window size (checked by `review.overlapping_texts` in the tests).
 
 `labels.window` is the command-line side of the same review: it draws one event (or any `--from`/`--to` window)
 into `plots/adjust/` with a proposed `--start`/`--end`, prints why the event is flagged (RAG question and answer),

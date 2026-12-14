@@ -202,3 +202,31 @@ def test_window_save_kind(lab, tmp_path, monkeypatch):
     assert read_review(tmp_path / "plots").set_index("id").loc["F002", "new_kind"] == "cold_fill (hold)"
     with pytest.raises(SystemExit):
         window.main(["F002", "--kind", "nonsense", "--save", "--out", str(tmp_path)])
+
+
+@pytest.mark.parametrize("size", [(15, 10), (14.4, 8.3), (12, 7.2)])
+def test_review_window_text_never_overlaps(lab, tmp_path, size):
+    """No two texts in the review window overlap, and no text runs into a panel, box or button it is not part of,
+    on a big, a laptop-sized and a small window, for a plain fill, a flagged fill with a proposed start, an
+    unmatched mention, the vapour-cooling non-fill, and with a long red message."""
+    import matplotlib
+    matplotlib.use("Agg")
+    from fridge_twin.labels.plots import _write_review, events, set_review
+    from fridge_twin.labels.review import ReviewApp, overlapping_texts
+
+    ev = events(lab)
+    _write_review(tmp_path, ev)
+    f003 = ev.set_index("id").loc["F003"]
+    set_review(tmp_path, "F003", f"{f003.start:%Y-%m-%d %H:%M}",
+               new_start=f"{f003.start - pd.Timedelta(minutes=1):%Y-%m-%d %H:%M}")
+    mention = ev[ev.kind == "logbook_unmatched"].id.iloc[0]
+    queue = ["F001", "F003", mention, "N001"]
+    app = ReviewApp(lab, ev, tmp_path, queue)
+    app.fig.set_size_inches(*size)
+    app._layout()
+    for k in range(len(queue)):
+        app.show(k)
+        assert overlapping_texts(app.fig) == [], (size, queue[k])
+    app.say("not saved: " + "a very long reason " * 30)
+    assert overlapping_texts(app.fig) == [], (size, "long message")
+    assert app.message.get_text().count("\n") <= 1  # wrapped to at most two lines

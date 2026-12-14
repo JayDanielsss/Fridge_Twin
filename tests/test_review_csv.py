@@ -259,3 +259,20 @@ def test_every_label_kind_has_a_definition():
     assert base <= set(defs), f"no definition for {sorted(base - set(defs))}"
     text = kind_glossary()
     assert all(k in text for k in base)
+
+
+def test_atomic_save_keeps_the_file_permissions(tmp_path):
+    import os
+    import stat
+
+    import pandas as pd
+
+    from fridge_twin.labels.plots import _write_csv
+    path = tmp_path / "review.csv"
+    _write_csv(pd.DataFrame({"a": [1]}), path)              # new file: the umask's usual mode, not mkstemp's 0600
+    umask = os.umask(0)
+    os.umask(umask)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o666 & ~umask
+    os.chmod(path, 0o640)
+    _write_csv(pd.DataFrame({"a": [2]}), path)              # existing file: its own mode is kept
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640

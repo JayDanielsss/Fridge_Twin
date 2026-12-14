@@ -320,3 +320,24 @@ def test_window_prints_why_an_event_is_flagged(cli, tmp_path, capsys):
     assert "A normal top-up after a transfer." in out
     cli("F001")
     assert "needs confirmation" not in capsys.readouterr().out
+
+
+def test_definitions_pop_up_with_id_letters_and_every_kind(tmp_path):
+    app = _app(tmp_path)
+    fig = app.show_definitions()
+    text = "\n".join(t.get_text() for t in fig.texts)
+    assert "N = " in text and "F = " in text and "B = " in text and "M = " in text and "E = " in text
+    assert "vapour_cooling" in text and "production_feed" in text and "N001 is the first non-fill" in text
+    assert app.show_definitions() is fig                   # brought back, not opened twice
+    plt.close(fig)
+    app._on_key(SimpleNamespace(key="d"))                  # d opens it again once closed
+    assert app._defs_fig is not fig and plt.fignum_exists(app._defs_fig.number)
+
+
+def test_title_says_what_the_id_means(tmp_path):
+    app = _app(tmp_path)
+    assert "F001 = fill #1" in app.title.get_text()
+    app.goto("M001")
+    assert "M001 = logbook mention #1" in app.title.get_text()
+    assert plots.id_meaning("N012") == "non-fill #12" and plots.id_meaning("B04") == "boil-off #4"
+    assert plots.id_meaning("X1") == "X1"

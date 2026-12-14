@@ -401,14 +401,36 @@ def kind_definitions(p=None) -> dict[str, str]:
     }
 
 
+ID_PREFIXES = {  # the letter of an event id (pipeline.py `_ids`, episodes.py) -> what it is
+    "F": ("fill", "a fill (top_up or cold_fill)"),
+    "N": ("non-fill", "a valve opening that is not a fill (blip, stall, no_response, boiloff_transition, "
+                      "production_kick, vapour_cooling, feed, production_feed)"),
+    "B": ("boil-off", "a boil-off cooling interval"),
+    "M": ("logbook mention", "a logbook entry that mentions a fill (logbook_unmatched when no fill matches it)"),
+    "E": ("episode", "an episode: a training window of hold mode or boil-off cooling, cut at fills"),
+}
+
+
+def id_meaning(eid: str) -> str:
+    """'N001' -> 'non-fill #1'; the id unchanged if its letter is not a known prefix."""
+    name = ID_PREFIXES.get(eid[:1].upper(), (None,))[0]
+    return f"{name} #{int(eid[1:])}" if name and eid[1:].isdigit() else eid
+
+
 def kind_glossary(width: int = 100, p=None) -> str:
-    """The label definitions as terminal text: one entry per kind, wrapped to `width`."""
+    """The event ids and label definitions as plain text: one entry per id letter and per kind, wrapped to `width`."""
     from .detect import Params
     p = p or Params()
-    lines = ["Label definitions", "=================",
-             textwrap.fill(f"Fill kinds carry their mode: (hold) = microwaves off, backing pump only; (production) = "
-                           f"boosters or microwaves on, where only valve openings >= {p.production_fill_turns:g} turns "
-                           "count as fills.", width), ""]
+    lines = ["Event ids", "=========",
+             textwrap.fill("Each event id is a letter and a number. The number counts the events of that letter in time "
+                           "order across the loads in the run, from 1: N001 is the first non-fill, F047 the 47th fill. "
+                           "Ids come from the detector and do not change when review.csv is applied.", width), ""]
+    for letter, (_, text) in ID_PREFIXES.items():
+        lines.append(textwrap.fill(text, width, initial_indent=f"{letter} = ", subsequent_indent="    "))
+    lines += ["", "Label definitions", "=================",
+              textwrap.fill(f"Fill kinds carry their mode: (hold) = microwaves off, backing pump only; (production) = "
+                            f"boosters or microwaves on, where only valve openings >= {p.production_fill_turns:g} turns "
+                            "count as fills.", width), ""]
     defs = kind_definitions(p)
     pad = max(map(len, defs)) + 2
     for kind, text in defs.items():
@@ -506,15 +528,24 @@ def _validate(row: pd.Series, fields: dict) -> None:
 
 
 def _write_csv(df: pd.DataFrame, path: Path) -> None:
-    """Write atomically: a temp file in the same folder, then os.replace, so a crash never leaves a half file."""
+    """Write atomically: a temp file in the same folder, then os.replace, so a crash never leaves a half file.
+    The file keeps its permissions (a new one gets the usual rw-r--r-- under the umask), not mkstemp's private 0600."""
     import os
+    import stat
     import tempfile
+    if path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    else:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", newline="") as f:
             df.to_csv(f, index=False)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
