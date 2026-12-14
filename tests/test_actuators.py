@@ -154,6 +154,33 @@ def test_gvb_move_slope():
     assert speeds.gvb_moves(raw.assign(**{"GVBypass Opening": 0.02})).empty    # a flat opening has no move
 
 
+def gvb_runs(speeds_, dur, nose):
+    t0 = pd.Timestamp("2024-06-17 01:00", tz=CENTRAL)
+    n = len(speeds_)
+    start = t0 + pd.to_timedelta(np.arange(n) * 100, unit="s")
+    dur = np.broadcast_to(np.asarray(dur, float), n)
+    return pd.DataFrame({"t_start": start, "t_end": start + pd.to_timedelta(dur, unit="s"),
+                         "d_turns": np.asarray(speeds_) * dur, "speed_turns_s": speeds_,
+                         "nose_pct": np.broadcast_to(np.asarray(nose, float), n)})
+
+
+def test_gvb_speed_is_p95_of_long_runs_outside_dry_fridge():
+    sp = list(np.linspace(0.010, 0.030, 40)) + [0.5] * 5 + [0.4] * 5     # 40 good runs, 5 too short, 5 in a dry fridge
+    dur = [20.0] * 40 + [1.6] * 5 + [20.0] * 5
+    nose = [60.0] * 40 + [60.0] * 5 + [0.2] * 5
+    rows = {c.name: c for c in speeds.speed_constants(pd.DataFrame(columns=speeds.MOVE_COLUMNS), gvb_runs(sp, dur, nose))}
+    mx, med = rows["gvb_speed_max"], rows["gvb_speed_median"]
+    assert mx.value == pytest.approx(np.quantile(np.linspace(0.010, 0.030, 40), 0.95))
+    assert med.value == pytest.approx(0.020) and mx.n_events == med.n_events == 40
+    assert np.isnan(mx.spread) and mx.status == "measured"
+    assert "resolution-limited" in mx.method and "p95" in mx.method and "5 s" in mx.method
+
+
+def test_gvb_speed_not_enough_data_after_the_filter():
+    rows = {c.name: c for c in speeds.speed_constants(pd.DataFrame(columns=speeds.MOVE_COLUMNS), gvb_runs([0.03] * 5, 1.6, 60.0))}
+    assert rows["gvb_speed_max"].status == "not_enough_data" and np.isnan(rows["gvb_speed_max"].value)
+
+
 # ------------------------------------------------------------------ constants.csv
 
 def test_constants_status_validated(tmp_path):
