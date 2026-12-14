@@ -20,7 +20,7 @@ def out(tmp_path_factory, real_dataset):
     assert dpca(["fit", *common, "--labels", str(lab), "--selection", str(sel / "selection.csv"),
                  "--l-max", "4", "--k-max", "12"]) == 0
     assert dpca(["detect", *common, "--labels", str(lab)]) == 0
-    assert dpca(["report", *common]) == 0
+    assert dpca(["report", *common, "--labels", str(lab)]) == 0
     return o
 
 

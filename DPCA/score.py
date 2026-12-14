@@ -13,6 +13,7 @@ from fridge_twin.dataset.saturation import SATURATION, flag_column
 from fridge_twin.labels.detect import Params
 from fridge_twin.labels.wet import hx_bot_threshold
 
+CROSSING_WINDOW_MIN = 10  # a reconstructed crossing this close (minutes) to a true one is a match
 KINDS = ["stall", "no_response", "boiloff", "overfill", "nose_level_fault"]
 
 
@@ -43,27 +44,48 @@ def events(df: pd.DataFrame, overfill_ids: set[str]) -> pd.DataFrame:
     return ev.sort_values("start", kind="stable").reset_index(drop=True)
 
 
+def alarm_window(alarm: pd.Series, start: pd.Timestamp, end: pd.Timestamp, grace_min: int = 10) -> pd.DatetimeIndex:
+    """Alarm minutes inside the detection window [start, end + grace]; the one place that rule lives."""
+    on = alarm.index[alarm.to_numpy()]
+    return on[(on >= start) & (on <= end + pd.Timedelta(minutes=grace_min))]
+
+
 def score_detector(df: pd.DataFrame, alarm: pd.Series, statistic_index: pd.Index, ev: pd.DataFrame,
                    normal: pd.Series, grace_min: int = 10) -> tuple[pd.DataFrame, dict]:
     """Per-event scorable / detected / time_to_detect_min and the summary dict.
-    An event with no statistic minute is not scorable: detected and time_to_detect_min are NaN."""
+    An event with no statistic minute is not scorable: detected and time_to_detect_min are NaN.
+    Detected = an alarm minute in [start, end + grace], time to detect = first such minute - start. Two flags
+    qualify that: alarm_active_at_start (the alarm run began before the event: already on at the first scorable
+    minute and the minute before) and detected_in_grace (the first alarm minute is after the event end).
+    Also per event: mode (most common lbl__mode) and episode_frac (share of minutes inside an episode)."""
     alarm = alarm.reindex(statistic_index, fill_value=False).astype(bool)
-    grace = pd.Timedelta(minutes=grace_min)
-    scorable, detected, ttd = [], [], []
+    scorable, detected, ttd, active, in_grace, modes, ep_frac = [], [], [], [], [], [], []
     for r in ev.itertuples():
-        sc = bool(((statistic_index >= r.start) & (statistic_index <= r.end)).any())
-        scorable.append(sc)
-        if not sc:
+        inside = (df.index >= r.start) & (df.index <= r.end)
+        mode = df.loc[inside, "lbl__mode"].dropna()
+        modes.append(mode.mode().iloc[0] if len(mode) else None)
+        ep_frac.append(float(df.loc[inside, "lbl__episode_id"].notna().mean()) if inside.any() else np.nan)
+        stat_in = statistic_index[(statistic_index >= r.start) & (statistic_index <= r.end)]
+        scorable.append(len(stat_in) > 0)
+        if not len(stat_in):
             detected.append(np.nan)
             ttd.append(np.nan)
+            active.append(False)
+            in_grace.append(False)
             continue
-        hit = alarm.index[alarm.to_numpy() & (alarm.index >= r.start) & (alarm.index <= r.end + grace)]
+        hit = alarm_window(alarm, r.start, r.end, grace_min)
         detected.append(len(hit) > 0)
         ttd.append((hit[0] - r.start) / MINUTE if len(hit) else np.nan)
+        active.append(bool(alarm.get(stat_in[0], False) and alarm.get(stat_in[0] - MINUTE, False)))
+        in_grace.append(bool(len(hit) and hit[0] > r.end))
     res = ev.copy()
     res["scorable"] = scorable
     res["detected"] = pd.Series(detected, index=res.index, dtype=object)
     res["time_to_detect_min"] = pd.Series(ttd, index=res.index, dtype=float)
+    res["alarm_active_at_start"] = active
+    res["detected_in_grace"] = in_grace
+    res["mode"] = modes
+    res["episode_frac"] = ep_frac
 
     ok = normal.reindex(statistic_index, fill_value=False).astype(bool)
     n_norm, n_fa = int(ok.sum()), int((ok & alarm).sum())
@@ -71,16 +93,19 @@ def score_detector(df: pd.DataFrame, alarm: pd.Series, statistic_index: pd.Index
     for k in KINDS:
         sub = res[res.kind == k]
         per_kind[k] = {"n": int(len(sub)), "scorable": int(sub.scorable.sum()),
-                       "detected": int((sub.detected == True).sum())}  # noqa: E712
+                       "detected": int((sub.detected == True).sum()),  # noqa: E712
+                       "alarm_active_at_start": int(sub.alarm_active_at_start.sum()),
+                       "detected_in_grace": int(sub.detected_in_grace.sum())}
     mode = df["lbl__mode"].reindex(statistic_index)
     quench = df["lbl__excluded_reason"].reindex(statistic_index).eq("quench")
-    sanity = {}
+    sanity, sanity_counts = {}, {}
     for name, m in (("production", mode.eq("production")), ("pump_off", mode.eq("pump_off")), ("quench", quench)):
-        n = int(m.sum())
-        sanity[name] = float(alarm[m.to_numpy()].sum() / n) if n else None
+        n, n_al = int(m.sum()), int(alarm[m.to_numpy()].sum())
+        sanity[name] = float(n_al / n) if n else None
+        sanity_counts[name] = {"n_alarm": n_al, "n_scorable": n}
     return res, {"false_alarm_rate": float(n_fa / n_norm) if n_norm else None,
                  "n_normal_scorable": n_norm, "n_false_alarm": n_fa,
-                 "per_kind": per_kind, "sanity": sanity}
+                 "per_kind": per_kind, "sanity": sanity, "sanity_counts": sanity_counts}
 
 
 # ---- twin basis: reconstruction quality of the obs__ channels -------------------------------------------
@@ -113,7 +138,7 @@ def _crossings(s: pd.Series) -> pd.DataFrame:
     return pd.DataFrame({"t": idx[hit], "direction": np.where(v[hit], "wet", "dry")})
 
 
-def crossing_errors(true_wet: pd.Series, rec_wet: pd.Series, window_min: int = 10) -> pd.DataFrame:
+def crossing_errors(true_wet: pd.Series, rec_wet: pd.Series, window_min: int = CROSSING_WINDOW_MIN) -> pd.DataFrame:
     """Per true crossing (t, direction): error_min = nearest same-direction reconstructed crossing within
     +-window_min minus the true one (signed, minutes); NaN when there is none (missed)."""
     tc, rc = _crossings(true_wet), _crossings(rec_wet)

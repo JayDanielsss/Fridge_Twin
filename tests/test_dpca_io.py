@@ -77,7 +77,7 @@ def test_fit_cli_end_to_end(tmp_path, capsys):
                  "--selection", str(tmp_path / "sel.csv"), "--out", str(out), "--l-max", "2",
                  "--k-max", "2", "--rmse-z-max", "0.5", "--crossing-max-min", "3"]) == 0
     assert "twin k=" in capsys.readouterr().out
-    for f in ("lag_selection.csv", "validation_spe.csv", "twin_k_sweep.csv",
+    for f in ("detector/lag_selection.csv", "detector/validation_spe.csv", "twin_basis/twin_k_sweep.csv",
               "detector/model.npz", "detector/manifest.json",
               "twin_basis/model.npz", "twin_basis/manifest.json"):
         assert (out / f).exists(), f
@@ -90,4 +90,4 @@ def test_fit_cli_end_to_end(tmp_path, capsys):
     json.loads((out / "detector" / "manifest.json").read_text())
     p = meta_t["parameters"]
     assert (p["k_max"], p["rmse_z_max"], p["crossing_max_min"]) == (2, 0.5, 3.0)
-    assert len(pd.read_csv(out / "twin_k_sweep.csv")) <= 2
+    assert len(pd.read_csv(out / "twin_basis" / "twin_k_sweep.csv")) <= 2

@@ -15,8 +15,8 @@ from matplotlib.patches import Patch  # noqa: E402
 
 from DPCA import io  # noqa: E402
 from DPCA.core import MINUTE, contributions, prepare  # noqa: E402
-from DPCA.data import load_split, segment_id  # noqa: E402
-from DPCA.score import KEY_CHANNELS, KINDS, twin_metrics  # noqa: E402
+from DPCA.data import fit_mask, segment_id  # noqa: E402
+from DPCA.score import CROSSING_WINDOW_MIN, KEY_CHANNELS, KINDS, alarm_window, twin_metrics  # noqa: E402
 
 # Okabe-Ito (colour-blind safe): one fixed colour per event kind, one per statistic
 KIND_COLOUR = {"stall": "#E69F00", "no_response": "#56B4E9", "boiloff": "#D55E00",
@@ -117,7 +117,7 @@ def plot_t2_spe(st: pd.DataFrame, ev: pd.DataFrame, lim, path: Path) -> None:
         _style(ax)
     axes[1].set_xlabel("time (UTC)")
     handles = [Patch(color=KIND_COLOUR[k], alpha=0.5, label=k.replace("_", " ")) for k in KINDS if (ev.kind == k).any()]
-    handles += [plt.Line2D([], [], color=LIMIT_COLOUR, ls="--", label="empirical limit (99 %, leave-one-load-out)"),
+    handles += [plt.Line2D([], [], color=LIMIT_COLOUR, ls="--", label=f"empirical limit ({100 * lim.q:g} %, leave-one-load-out)"),
                 plt.Line2D([], [], color=INK, ls="none", marker=".", label="alarm minute")]
     axes[0].legend(handles=handles, frameon=False, fontsize=8, ncol=3, loc="upper left")
     axes[0].set_title("L08: T² and SPE, labelled events shaded")
@@ -164,24 +164,40 @@ def _detection_table(ev: pd.DataFrame, summary: dict) -> pd.DataFrame:
         rows.append({"kind": k, "events": p["n"], "not scorable": p["n"] - p["scorable"],
                      "scorable": p["scorable"], "detected": p["detected"],
                      "missed": p["scorable"] - p["detected"],
+                     "alarm active at start": p["alarm_active_at_start"], "detected in grace": p["detected_in_grace"],
                      "detection rate": _pct(p["detected"] / p["scorable"]) if p["scorable"] else "n/a",
                      "median time to detect (min)": f"{ttd.median():.1f}" if len(ttd) else "n/a",
                      "range (min)": f"{ttd.min():.0f}-{ttd.max():.0f}" if len(ttd) else "n/a"})
     return pd.DataFrame(rows)
 
 
+def _lag_check(lag: pd.DataFrame, vspe: pd.DataFrame, L: int) -> str:
+    """Cross-check of the Ku lag against held-out SPE, and the lags where Ku's r_new >= 0 assumption fails."""
+    best = {f"fit {f} / validate {o}": int(g.l[g.mean_spe.idxmin()]) for (f, o), g in vspe.groupby(["fit_load", "val_load"])}
+    neg = [int(l) for l in lag.l[lag.r_new < 0]]
+    txt = ("Cross-check against held-out SPE: the lag with the lowest validation SPE is "
+           + ", ".join(f"l = {v} ({k})" for k, v in best.items()) + f"; the Ku choice is L = {L}. ")
+    txt += (f"r_new < 0 at l = {', '.join(map(str, neg))}: Ku assumes r_new >= 0, so the relation count is not separating "
+            "cleanly at the chosen eps there." if neg else "r_new is never negative, as Ku assumes.")
+    return txt + "\n"
+
+
 def _event_table(ev: pd.DataFrame) -> pd.DataFrame:
     def status(r) -> str:
         if not bool(r.scorable):
             return "NOT SCORABLE (no valid lagged minute)"
-        return "detected" if str(r.detected) == "True" else "MISSED"
+        if str(r.detected) != "True":
+            return "MISSED"
+        if r.alarm_active_at_start:
+            return "detected (alarm already active at start)"
+        return "detected (in grace, after event end)" if r.detected_in_grace else "detected"
     out = pd.DataFrame({"event": ev.event_id, "kind": ev.kind, "start": ev.start.astype(str).str[:16],
-                        "end": ev.end.astype(str).str[:16], "status": [status(r) for r in ev.itertuples()],
-                        "time to detect (min)": ev.time_to_detect_min})
+                        "end": ev.end.astype(str).str[:16], "mode": ev["mode"], "episode frac": ev.episode_frac,
+                        "status": [status(r) for r in ev.itertuples()], "time to detect (min)": ev.time_to_detect_min})
     return out
 
 
-def write_report(out: Path, df_test: pd.DataFrame) -> Path:
+def write_report(out: Path, df_test: pd.DataFrame, overfill_ids: set[str]) -> Path:
     """Write all plots, `twin_basis/reconstruction.csv` and `report.md` under `out`."""
     out = Path(out)
     det_dir, twin_dir = out / "detector", out / "twin_basis"
@@ -192,9 +208,9 @@ def write_report(out: Path, df_test: pd.DataFrame) -> Path:
     summary = json.loads((det_dir / "detector_summary.json").read_text())
     ev = pd.read_csv(det_dir / "events.csv", parse_dates=["start", "end"])
     st = pd.read_parquet(det_dir / "statistics_test.parquet")
-    lag = pd.read_csv(out / "lag_selection.csv")
-    vspe = pd.read_csv(out / "validation_spe.csv")
-    sweep = pd.read_csv(out / "twin_k_sweep.csv")
+    lag = pd.read_csv(det_dir / "lag_selection.csv")
+    vspe = pd.read_csv(det_dir / "validation_spe.csv")
+    sweep = pd.read_csv(twin_dir / "twin_k_sweep.csv")
     met = bool(tman["meta"]["criterion_met"])
     tp = tman["meta"]["parameters"]
 
@@ -205,30 +221,34 @@ def write_report(out: Path, df_test: pd.DataFrame) -> Path:
     plot_k_sweep(sweep, twin.k, met, tp["rmse_z_max"], tp["crossing_max_min"], twin_dir / "k_sweep.png")
 
     # contributions: mean over each detected event's alarm minutes (the event plus the grace period)
-    grace = pd.Timedelta(minutes=summary["grace_min"])
     X = prepare(m, df_test, segment_id(df_test))
     ct, cs = contributions(m, X)
     contrib_plots = []
     for r in ev.itertuples():
         if str(r.detected) != "True":
             continue
-        rows = st.index[st["alarm"].to_numpy() & (st.index >= r.start) & (st.index <= r.end + grace)]
+        rows = alarm_window(st["alarm"], r.start, r.end, summary["grace_min"])
         plot_contributions(ct.loc[rows].mean(), cs.loc[rows].mean(),
                            f"{r.event_id} ({r.kind}): mean contribution over {len(rows)} alarm minutes",
                            det_dir / f"contrib_{r.event_id}.png")
         contrib_plots.append(r.event_id)
 
-    rec = twin_metrics(twin, df_test, segment_id(df_test))
+    # the twin is only fitted on episode minutes: score L08 only there (channels masked before prepare, as in select.held_out)
+    tmask = fit_mask(df_test, "twin_basis", overfill_ids)
+    seg = segment_id(df_test)
+    df_twin = df_test.assign(**{c: df_test[c].where(tmask) for c in twin.cols})
+    n_twin_rows = len(prepare(twin, df_twin, seg))
+    rec = twin_metrics(twin, df_twin, seg)
     rec.index.name = "channel"
     rec.to_csv(twin_dir / "reconstruction.csv")
 
-    md = _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec, contrib_plots)
+    md = _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec, contrib_plots, n_twin_rows)
     path = out / "report.md"
     path.write_text(md)
     return path
 
 
-def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec, contrib_plots) -> str:
+def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec, contrib_plots, n_twin_rows) -> str:
     dp, tp, dm = dman["meta"]["parameters"], tman["meta"]["parameters"], dman["meta"]
     n_stat = summary["n_statistic_rows"]
     L = [f"# DPCA detector and twin basis (#34)\n"]
@@ -250,6 +270,7 @@ def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec,
     L.append(f"L is the largest l with r_new > 0, so **L = {m.L}**. `r_new(l) = n_relations(l) - sum_(i<l) (l-i+1) r_new(i)`.\n")
     L.append(_md(lag, {"r_new": ".0f"}))
     L.append("![lag selection](detector/lag_selection.png)\n")
+    L.append(_lag_check(lag, vspe, m.L))
     L.append("### Held-out SPE by lag\n")
     L.append("Mean SPE on the held-out load (fit one of L06 / L07, validate on the other), k by parallel analysis per fold.\n")
     L.append(_md(vspe, {"mean_spe": ".4g"}))
@@ -259,7 +280,7 @@ def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec,
     L.append("## Limits\n")
     L.append(_md(pd.DataFrame({"statistic": ["T2", "SPE"], "empirical (LOLO)": [lim.t2, lim.spe],
                                "textbook": [lim.t2_textbook, lim.spe_textbook]}), {"empirical (LOLO)": ".4g", "textbook": ".4g"}))
-    L.append("The alarm uses the empirical limits. They are the 99 % quantile of each load scored by a model fitted on the "
+    L.append(f"The alarm uses the empirical limits. They are the {100 * dp["q"]:g} % quantile of each load scored by a model fitted on the "
              "other load, so they include load-to-load shift; the textbook limits assume the fit rows are all there is and "
              "are far too tight for a new load.\n")
 
@@ -270,14 +291,28 @@ def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec,
              f"unanswered fills, overfills and nose-level faults). Alarm minutes on normal minutes: "
              f"**{summary['n_false_alarm']} of {summary['n_normal_scorable']} = {_pct(summary['false_alarm_rate'])}**.\n")
     L.append("Sanity (alarm fraction of scored minutes in modes that should or should not alarm): "
-             + ", ".join(f"{k} {_pct(v)}" for k, v in summary["sanity"].items()) + ".\n")
+             + ", ".join(f"{k} {_pct(v)} ({summary['sanity_counts'][k]['n_alarm']} of {summary['sanity_counts'][k]['n_scorable']})"
+                         for k, v in summary["sanity"].items()) + ".\n")
     L.append("### Time to detect\n")
     L.append("Counts first: some kinds have only a handful of L08 events (one boil-off), so rates are coarse. "
              "Not scorable means no valid lagged minute inside the event, which is different from missed. "
-             "Time to detect is minutes from event start to the first alarm minute.\n")
+             "Time to detect is minutes from event start to the first alarm minute, and an alarm counts if it falls between the "
+             f"event start and {summary['grace_min']} min after its end.\n")
+    L.append("**Qualified detections.** Some detections are not a fresh alarm raised by the event: 'alarm active at start' means "
+             "the alarm run began before the event (so its time to detect of 0 is not a reaction to the event), and 'detected in "
+             "grace' means the first alarm minute came after the event ended. Neighbouring events can share one alarm run this way, "
+             "so read those detections as qualified, not as clean hits.\n")
     L.append(_md(_detection_table(ev, summary)))
+    L.append("### Domain mismatch\n")
+    n_ev, n_noep = len(ev), int((ev.episode_frac == 0).sum())
+    n_prod = int((ev["mode"] == "production").sum())
+    L.append(f"The detector is fitted on episode minutes and its false-alarm rate is measured on episode minutes only, but "
+             f"{n_noep} of the {n_ev} L08 events have no episode minutes and {n_prod} lie mostly in production, which the spec "
+             "treats as sanity-only. Detection of those events is therefore outside the fit domain; the per-event `mode` and "
+             "`episode frac` columns below show where each lies. No event was rescored; how to score them is left to the "
+             "project owner.\n")
     L.append("### Events\n")
-    L.append(_md(_event_table(ev), {"time to detect (min)": ".0f"}))
+    L.append(_md(_event_table(ev), {"time to detect (min)": ".0f", "episode frac": ".2f"}))
     L.append("![T2 and SPE on L08](detector/t2_spe_L08.png)\n")
     L.append("Shading marks each labelled event; events shorter than 1/300 of the span are drawn wider than they are.\n")
     if contrib_plots:
@@ -319,9 +354,11 @@ def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec,
     L.append("\nAt the used k the criterion fails on: " + ("; ".join(fails) if fails else "nothing (met)") + ".")
     L.append("\n![k sweep](twin_basis/k_sweep.png)\n")
     L.append("### Reconstruction on L08\n")
+    L.append(f"Scored only on L08 episode minutes (the twin's fit domain); **{n_twin_rows}** L08 rows have a valid lagged "
+             "window there.\n")
     L.append("RMSE in raw units of the clipped reconstruction against the true value, beside persistence (the value one "
              "minute earlier), on the same rows. Ratio below 1 means the twin basis beats persistence. Crossings are wet/dry "
-             "changes of the level resistors; error is to the nearest same-direction reconstructed crossing within 10 min.\n")
+             f"changes of the level resistors; error is to the nearest same-direction reconstructed crossing within {CROSSING_WINDOW_MIN} min.\n")
     t = rec.reset_index()
     t["rmse / persistence"] = t["rmse"] / t["rmse_persistence"]
     t["channel"] = t["channel"].str.removeprefix("obs__")

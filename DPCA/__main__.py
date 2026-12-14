@@ -44,7 +44,8 @@ def _meta(fit: str, argv: list[str], args: argparse.Namespace, df: pd.DataFrame,
 
 def fit(args: argparse.Namespace, argv: list[str]) -> int:
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    (out / "detector").mkdir(parents=True, exist_ok=True)
+    (out / "twin_basis").mkdir(parents=True, exist_ok=True)
     df = load_split(Path(args.dataset), "train")  # L06 + L07 only; test.parquet is never read here
     seg = segment_id(df)
     over = overfill_fill_ids(Path(args.labels))
@@ -54,8 +55,8 @@ def fit(args: argparse.Namespace, argv: list[str]) -> int:
     mask = fit_mask(df, "detector", over)
     lag = choose_lag(df, cols, seg, mask, args.l_max, args.eps)
     L = lag.L
-    lag.table.to_csv(out / "lag_selection.csv", index=False)
-    validation_spe(df, cols, seg, mask, l_max=args.l_max).to_csv(out / "validation_spe.csv", index=False)
+    lag.table.to_csv(out / "detector" / "lag_selection.csv", index=False)
+    validation_spe(df, cols, seg, mask, l_max=args.l_max).to_csv(out / "detector" / "validation_spe.csv", index=False)
     k = max(1, parallel_analysis(fit_matrix(df, cols, L, seg, mask)[1].to_numpy()))
     model = fit_model(df, cols, L, k, seg, mask)
     lim = lolo_limits(df, cols, L, k, seg, mask, q=args.q)
@@ -66,7 +67,7 @@ def fit(args: argparse.Namespace, argv: list[str]) -> int:
     tmask = fit_mask(df, "twin_basis", over)
     tk, met, sweep = choose_twin_k(df, tcols, L, seg, tmask, k_max=args.k_max, rmse_z_max=args.rmse_z_max,
                                   crossing_max_min=args.crossing_max_min)
-    sweep.to_csv(out / "twin_k_sweep.csv", index=False)
+    sweep.to_csv(out / "twin_basis" / "twin_k_sweep.csv", index=False)
     twin = fit_model(df, tcols, L, tk, seg, tmask)
     tparams = {**params, "k_max": args.k_max, "rmse_z_max": args.rmse_z_max,
                "crossing_max_min": args.crossing_max_min}
@@ -101,7 +102,7 @@ def detect(args: argparse.Namespace, argv: list[str]) -> int:
 
 
 def report(args: argparse.Namespace, argv: list[str]) -> int:
-    path = write_report(Path(args.out), load_split(Path(args.dataset), "test"))
+    path = write_report(Path(args.out), load_split(Path(args.dataset), "test"), overfill_fill_ids(Path(args.labels)))
     print(f"report: {path}")
     return 0
 
@@ -133,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     d.set_defaults(run=detect)
     r = sub.add_parser("report", help="plots and report.md from the fit and detect outputs")
     r.add_argument("--dataset", default=str(REPO / "outputs" / "dataset"), help="folder with test.parquet (#2)")
+    r.add_argument("--labels", default=str(REPO / "outputs" / "labels"), help="folder with fills.csv")
     r.add_argument("--out", default=str(REPO / "outputs" / "dpca"))
     r.set_defaults(run=report)
     args = ap.parse_args(argv)
