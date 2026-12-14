@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from DPCA.core import fit_matrix, fit_model, prepare, spe
+from DPCA.core import DPCAModel, fit_matrix, fit_model, prepare, spe
 
 
 def _eigs(X: np.ndarray) -> np.ndarray:
@@ -62,6 +62,13 @@ def choose_lag(df: pd.DataFrame, cols: list[str], segments: pd.Series, mask: pd.
     return LagChoice(max(pos) if pos else 0, r_new, pd.DataFrame(rows))
 
 
+def held_out(model: DPCAModel, df: pd.DataFrame, segments: pd.Series, mask: pd.Series,
+             val_load: str) -> pd.DataFrame:
+    """Lagged matrix of `val_load`'s masked minutes (windows fully inside), scaled by the model's scaler."""
+    val_m = mask.reindex(df.index, fill_value=False).astype(bool) & (df["ctx__load"] == val_load)
+    return prepare(model, df[model.cols].where(val_m), segments)
+
+
 def validation_spe(df: pd.DataFrame, cols: list[str], segments: pd.Series, mask: pd.Series,
                    loads: tuple[str, ...] = ("L06", "L07"), l_max: int = 10) -> pd.DataFrame:
     """Mean SPE on the held-out load's masked rows, for every lag and ordered (fit, val) load pair;
@@ -76,8 +83,7 @@ def validation_spe(df: pd.DataFrame, cols: list[str], segments: pd.Series, mask:
                 fit_m = mask & (df["ctx__load"] == fit_load)
                 k = max(1, parallel_analysis(_masked_lagged(df, cols, segments, fit_m, l).to_numpy()))
                 model = fit_model(df, cols, l, k, segments, fit_m)
-                val_m = mask & (df["ctx__load"] == val_load)
-                X = prepare(model, df[cols].where(val_m), segments)
+                X = held_out(model, df, segments, mask, val_load)
                 rows.append({"l": l, "fit_load": fit_load, "val_load": val_load,
                              "mean_spe": float(spe(model, X).mean())})
     return pd.DataFrame(rows)
