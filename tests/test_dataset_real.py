@@ -126,6 +126,13 @@ def test_jul6_false_full_reading_is_a_fault_and_dry(built):
     assert test.lbl__nose_level_fault.sum() > 500
 
 
+def test_heat_ex_top_wet_plateau_is_not_flagged(built):
+    """Jul 3 2024 18:30: Heat-Ex Top wet at ~1550 ohm, its chip's wet value; no fault column marks it."""
+    _, _, _, test = built
+    assert "lbl__heat_ex_top_fault" not in test
+    assert test.loc[pd.Timestamp("2024-07-03 18:30", tz="America/Chicago"), "obs__heat_ex_top_ohm"] > 1500
+
+
 def test_jul7_hold_staircase_is_stale(built):
     _, _, _, test = built
     w = test.loc[pd.Timestamp("2024-07-07 04:45", tz="America/Chicago"):pd.Timestamp("2024-07-07 05:40", tz="America/Chicago")]
@@ -135,5 +142,6 @@ def test_jul7_hold_staircase_is_stale(built):
 def test_card_lists_nose_probe_limits(built):
     out, _, _, _ = built
     card = (out / "data_card.md").read_text()
-    for s in ("Nose level probe", "saturates", "ECL #6181", "Jul 6", "HOLD", "Jun 6 20:00"):
+    for s in ("Nose level probe", "saturates", "ECL #6181", "Jul 6", "HOLD", "Jun 6 20:00", "ECL #5863",
+              "ECL #5448", "Jul 6 21:10"):
         assert s in card, s

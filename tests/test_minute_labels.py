@@ -198,3 +198,4 @@ def test_boiloff_beats_microwaves_on():
     out = minute_labels(IDX, lab, PUMP, microwaves=mw)
     assert out.loc[T("2024-06-17 14:30"), "lbl__mode"] == "boiloff"
     assert out.loc[T("2024-06-17 16:00"), "lbl__mode"] == "production"
+
