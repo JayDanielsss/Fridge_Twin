@@ -1005,3 +1005,50 @@ def test_types_separate():
     assert rows["prime_minutes_cold_fill"].status == "procedure_fallback" and rows["prime_minutes_cold_fill"].value == 105
     for c in rows.values():
         c.__post_init__()                                                      # every status is a valid one
+
+
+def test_unprimed_fill_below_20_slm_enters_the_fit_with_precool_0():
+    from fridge_twin.actuators import priming
+    df = prime_frame(120, lambda i: 10.0 if i < 50 else 20.0)                  # 10 slm until the opening, 20 slm from minute 50 on
+    fills = prime_fills(df.index, [("F1", "top_up", 50, "heatex_bottom")])
+    r = priming.precool(df, fills).iloc[0]
+    assert r.sep_slm == 10.0 and r.precool_min == 0                            # set point read at t_open - 1 min, not at the opening
+    base = knee_frame()
+    unprimed = base.iloc[:5].assign(sep_slm=10.0, precool_min=0.0, dead_ap_top_min=60.0, fill_id="U")
+    with_u = {c.name: c for c in priming.priming_constants(pd.concat([base, unprimed]))}["prime_minutes_top_up"]
+    without = {c.name: c for c in priming.priming_constants(base)}["prime_minutes_top_up"]
+    assert with_u.n_events == without.n_events + 5                             # the 10 slm fills are the left side of the fit
+    above = {c.name: c for c in priming.priming_constants(pd.concat([base, unprimed.assign(sep_slm=30.0)]))}["prime_minutes_top_up"]
+    assert above.n_events == without.n_events                                  # priming above 20 slm stays out
+
+
+def prime_section_inputs(tmp_path, n_fills, sep=lambda i: 20.0, minutes=4000):
+    """train.parquet + fills.csv: the separator at 20 slm for days, top-ups that are already wet (no measurable dead time)."""
+    df = prime_frame(minutes, sep)
+    df["obs__ann_plate_top_ohm"] = 1500.0
+    ds, lb = tmp_path / "ds", tmp_path / "lb"
+    ds.mkdir(), lb.mkdir()
+    df.to_parquet(ds / "train.parquet")
+    fills = prime_fills(df.index, [(f"F{i}", "top_up", 2000 + 100 * i, "heatex_bottom") for i in range(n_fills)]).assign(load="L06")
+    fills.to_csv(lb / "fills.csv", index=False)
+    return ds, lb
+
+
+def test_section_says_top_up_precool_runs_for_days_and_knee_is_unidentified(tmp_path):
+    from fridge_twin.actuators import Context, priming
+    ds, lb = prime_section_inputs(tmp_path, 12)
+    out = tmp_path / "out"
+    out.mkdir()
+    s = priming.priming_section(Context(root=tmp_path, dataset=ds, labels=lb, out=out, windows=[]))
+    assert "Top-up precool runs for days in hold (median 2550 min over 12 fills)" in s.body
+    assert "cannot identify a top-up priming knee" in s.body and "procedure value" in s.body
+    assert "set point is read at t_open - 1 min" in s.body and "below 20 slm" in s.body
+
+
+def test_section_does_not_claim_days_when_precool_is_short(tmp_path):
+    from fridge_twin.actuators import Context, priming
+    ds, lb = prime_section_inputs(tmp_path, 12, sep=lambda i: 20.0 if i % 100 >= 70 else 10.0)    # 30 min of priming before each opening
+    out = tmp_path / "out"
+    out.mkdir()
+    s = priming.priming_section(Context(root=tmp_path, dataset=ds, labels=lb, out=out, windows=[]))
+    assert "runs for days" not in s.body

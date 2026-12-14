@@ -5,7 +5,9 @@ before the valve opened; dead time = minutes from the opening to Ann-Plate Top >
 refined opening). A fill whose Ann-Plate Top was already wet at the opening has no measurable dead time: it stays in
 `priming.csv` with its flag and is left out of the fit. The knee is a one-breakpoint piecewise-linear fit of dead time
 against precool, per fill type; if it is not clean the constant is the procedure value (`procedure_fallback`).
-Set points above 20 slm (25 / 30 / 40) are counted, never fitted.
+Set points above 20 slm (25 / 30 / 40) are counted, never fitted. "20 slm only" means no priming above 20 slm: a fill
+opened with the separator below 20 slm (0 or 10 slm) has precool 0, is the unprimed reference (the left side of the
+knee) and stays in the fit. A fill's set point is the one at the minute before the opening (t_open - 1 min).
 
 Time is handled by timestamp: the separator series sits on a full 1 min grid, so a missing minute ends a run.
 """
@@ -31,6 +33,7 @@ PRIME_SLM = 20.0                                  # the set point whose effect i
 COUNT_SLM = (25, 30, 40)                          # reported as counts only
 MIN_SIDE = 4                                      # fills needed on each side of the knee
 FLAT_FRAC = 0.2                                   # slope after the knee within +-20 % of zero, as a fraction of the slope before
+DAYS_MIN = 1440.0                                 # a median precool of a day or more is "days in hold"
 FALLBACK_MIN = {"top_up": 30.0, "cold_fill": 105.0}   # procedure: 30 min top-up, 90-120 min cold fill
 TYPES = ("top_up", "cold_fill")
 COLUMNS = ["fill_id", "type", "t_open", "sep_slm", "precool_min", "dead_ap_top_min", "ap_top_already", "outcome"]
@@ -44,7 +47,7 @@ def _outcome(reached: pd.Series) -> pd.Series:
 
 
 def precool(df: pd.DataFrame, fills: pd.DataFrame, min_slm: float = PRIME_SLM) -> pd.DataFrame:
-    """Per fill: the separator set point just before the opening, minutes it ran at >= `min_slm` without a break before
+    """Per fill: the separator set point at t_open - 1 min (the minute before the opening), minutes it ran at >= `min_slm` without a break before
     the opening minute, dead time to Ann-Plate Top, its already-wet flag and the outcome. Fills outside `df` are skipped."""
     ms = milestones(df, fills)
     s = df[SEP][~df.index.duplicated()].sort_index()
@@ -96,8 +99,8 @@ def knee(precool_df: pd.DataFrame) -> dict:
 
 
 def priming_constants(precool_df: pd.DataFrame) -> list[Constant]:
-    """`prime_minutes_<type>` per fill type from the 20 slm fills (set point <= 20 slm; fills at 25 / 30 / 40 slm are
-    not in the fit): `measured` at the knee if accepted, else the procedure value with `procedure_fallback`.
+    """`prime_minutes_<type>` per fill type from the fills with set point <= 20 slm at t_open - 1 min. Fills below 20 slm
+    have precool 0 and are the unprimed reference of the fit; only priming above 20 slm (25 / 30 / 40) is left out: `measured` at the knee if accepted, else the procedure value with `procedure_fallback`.
     Plus `prime_fills_<n>_slm` counts, always `not_enough_data`."""
     fit = precool_df[precool_df.sep_slm <= PRIME_SLM]
     rows = []
@@ -145,6 +148,26 @@ def plot_priming(tab: pd.DataFrame, path: Path) -> None:
     plt.close(fig)
 
 
+def _verdicts(fit: pd.DataFrame, ktab: pd.DataFrame) -> list[str]:
+    """One data-driven sentence per fill type: the median precool and whether a knee was found, so the text stays true
+    when the numbers change."""
+    out = []
+    for r in ktab.itertuples():
+        name = r.type.replace("_", "-").capitalize()
+        n = int((fit["type"] == r.type).sum())
+        med = fit[fit["type"] == r.type].precool_min.median()
+        if r.accepted:
+            out.append(f"{name}: a knee at {r.knee_min:.0f} min of precool (slope after {r.slope_after:.2f}); the constant is measured.")
+        elif n and med >= DAYS_MIN:
+            out.append(f"{name} precool runs for days in hold (median {med:.0f} min over {n} fills), so 2024 data cannot identify "
+                       f"a {r.type.replace('_', '-')} priming knee; the constant is the procedure value ({FALLBACK_MIN[r.type]:g} min).")
+        else:
+            out.append(f"{name}: no clean knee in {n} fills (median precool {med:.0f} min); the constant is the procedure value "
+                       f"({FALLBACK_MIN[r.type]:g} min).")
+        out.append("")
+    return out
+
+
 def priming_section(ctx: Context) -> Section:
     """Priming table and knee per fill type from `train.parquet` and `fills.csv` (L06 + L07 fills only); writes
     priming.csv and plots/priming.png into `ctx.out`."""
@@ -183,10 +206,12 @@ def priming_section(ctx: Context) -> Section:
         "Ann-Plate Top was already wet at the opening has no dead time: it is in `priming.csv` with `ap_top_already` and "
         "is not in the fit. The knee is a continuous piecewise-linear fit with one breakpoint, searched with at least "
         f"{MIN_SIDE} fills on each side; it is accepted if dead time falls before the knee and the slope after it is "
-        f"within {FLAT_FRAC:.0%} of zero (relative to the slope before). Only fills opened with the separator at "
-        f"{PRIME_SLM:g} slm or less are fitted; 25 / 30 / 40 slm are counts. Otherwise the procedure value stands "
+        f"within {FLAT_FRAC:.0%} of zero (relative to the slope before). The set point is read at t_open - 1 min. "
+        f"Fills opened with the separator at {PRIME_SLM:g} slm or less are fitted: a fill below {PRIME_SLM:g} slm (0 or 10 slm) "
+        "has precool 0 and is the unprimed reference, the left side of the knee; \"20 slm only\" excludes priming "
+        "above 20 slm, so fills at 25 / 30 / 40 slm are counts only. Otherwise the procedure value stands "
         "(30 min top-up, 105 min cold fill; the procedure says 90-120 min).", "",
-        "### Knee per fill type", "", md_table(ktab.round(2)),
+        "### Knee per fill type", "", md_table(ktab.round(2)), *_verdicts(fit, ktab),
         "![priming](plots/priming.png)", "",
         "### Outcome", "",
         "`filled`: the labels say the fill reached a target (`reached_target` is Heat-Ex Bottom, Heat-Ex Top or nose 100 %); "
