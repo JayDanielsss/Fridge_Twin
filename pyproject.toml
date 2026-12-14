@@ -13,7 +13,7 @@ dependencies = ["pandas>=2.0", "numpy", "pyarrow", "matplotlib", "scipy"]
 dev = ["pytest"]
 
 [tool.setuptools.packages.find]
-include = ["fridge_twin*"]
+include = ["fridge_twin*", "DPCA*"]
 
 [tool.setuptools.package-data]
 "fridge_twin.labels" = ["*.csv"]
