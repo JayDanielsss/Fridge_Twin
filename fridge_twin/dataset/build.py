@@ -13,7 +13,9 @@ from ..labels.rag import RagCache
 from ..util import in_intervals
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
+from ..labels.microwaves import microwaves_on
 from .minute_labels import STALE_MIN_MINUTES, minute_labels, nose_fault, nose_stale
+from .saturation import SATURATION, flag_column, saturated
 from .setpoint import SetpointParams, infer, mark_dry
 
 SPLITS = {"train": ("L06", "L07"), "test": ("L08",)}
@@ -40,7 +42,7 @@ DERIVED: list[ChannelSpec] = [
     _c("phys__te_measurement", "bool", "timeline:state_timeline", "fridge held for a TE measurement (logbook-confirmed list te_periods.csv, else timeline)"),
     _c("phys__te_confidence", "", "timeline:state_timeline", "TE window source: logbook (times in an entry) / data (window from data around a logged TE) / timeline confidence"),
     _c("lbl__split", "", "derived:split", "train (L06, L07) or test (L08)"),
-    _c("lbl__mode", "", "labels:#1", "fridge mode, first match wins: excluded (quench, atm window, data gap) / boiloff / vapour_cooling / production / pump_off / no_data / hold"),
+    _c("lbl__mode", "", "labels:#1", "fridge mode, first match wins: excluded (quench, atm window, data gap) / boiloff / vapour_cooling / production (boosters or microwaves on) / pump_off / no_data / hold"),
     _c("lbl__episode_id", "", "labels:#1", "episode id"),
     _c("lbl__episode_type", "", "labels:#1", "episode type: hold / hold+boiloff / boiloff (a boil-off recovery)"),
     _c("lbl__fill_id", "", "labels:#1", "fill id"),
@@ -51,6 +53,10 @@ DERIVED: list[ChannelSpec] = [
     _c("lbl__excluded_reason", "", "labels:#1", "why the minute is outside an episode (#1 exclusions: production, quench, no_fill, atm_window, ...)"),
     _c("lbl__nose_level_stale", "bool", "derived:nose", f"nose level exactly flat >= {STALE_MIN_MINUTES} min mid-range (probe in HOLD, ~30 min updates; inferred)"),
     _c("lbl__nose_level_fault", "bool", "derived:nose", f"probe reads >= {Params().full_nose_pct:g} % while Ann-Plate Top reads dry (< {Params().nose_fault_ap_ohm:g} ohm): a false full reading"),
+    _c("lbl__microwaves_on", "bool", "derived:splitter", "microwaves on, from the splitter temperature (labels.microwaves); microwaves on is production"),
+    *[_c(flag_column(col, side), "bool", "derived:saturation",
+         f"{col} saturated: {'at or above' if side == 'high' else 'at or below'} {limit:g}, true value at or beyond it")
+      for col, limits in SATURATION.items() for side, limit in limits],
 ]
 
 
@@ -68,7 +74,8 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
     f = src.raw(load)
     idx = f.index
     pump = src.pump_states().reindex(idx).fillna("no data")
-    lbl = minute_labels(idx, lab, pump)
+    microwaves = microwaves_on(f.phys__splitter_temp)
+    lbl = minute_labels(idx, lab, pump, microwaves)
     per, segs = infer(f.obs__fridge_1000_torr, f.obs__fridge_100_torr, f.act__gvb_pos_turns,
                       pd.Series(lbl.lbl__fill_id.notna().to_numpy(), idx), sp)
     f = pd.concat([f, per], axis=1)
@@ -89,6 +96,8 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
     f = pd.concat([f, lbl], axis=1)
     f["lbl__nose_level_stale"] = nose_stale(f.obs__nose_lhe_pct)
     f["lbl__nose_level_fault"] = fault
+    f["lbl__microwaves_on"] = microwaves
+    f = pd.concat([f, saturated(f)], axis=1)
     segs.insert(0, "load", load.load_id)
     return f[columns_table().name.tolist()], segs
 

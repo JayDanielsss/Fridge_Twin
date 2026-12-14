@@ -180,3 +180,21 @@ def test_test_only_labels_carry_a_reason():
     t = label_counts(d).set_index("label")
     assert "ADR-0005" in t.loc["lbl__nose_level_fault", "why_test_only"]
     assert t.loc["lbl__new_flag", "why_test_only"] == "no reason recorded"
+
+
+def test_microwaves_on_is_production_even_with_the_pumps_in_hold():
+    """Jun 28 2024: microwaves on at 19:04 (ECL #5935), boosters only at ~20:04. Microwaves on is production."""
+    mw = pd.Series(False, IDX)
+    mw[T("2024-06-17 19:04"):T("2024-06-17 20:03")] = True
+    out = minute_labels(IDX, _lab(), PUMP, microwaves=mw)
+    assert (out.loc[T("2024-06-17 19:04"):T("2024-06-17 20:03"), "lbl__mode"] == "production").all()
+    assert out.loc[T("2024-06-17 19:03"), "lbl__mode"] == "hold"
+    assert out.loc[T("2024-06-17 20:04"), "lbl__mode"] == "hold"
+
+
+def test_boiloff_beats_microwaves_on():
+    mw = pd.Series(True, IDX)
+    lab = _lab(boiloff=pd.DataFrame(dict(boiloff_id=["B01"], start=[T("2024-06-17 14:00")], end=[T("2024-06-17 15:00")])))
+    out = minute_labels(IDX, lab, PUMP, microwaves=mw)
+    assert out.loc[T("2024-06-17 14:30"), "lbl__mode"] == "boiloff"
+    assert out.loc[T("2024-06-17 16:00"), "lbl__mode"] == "production"

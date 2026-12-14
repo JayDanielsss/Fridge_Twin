@@ -43,6 +43,12 @@ KNOWN_ISSUES = [
     "be placed (the timeline's window was a T1/hold at 100 Torr), so it is not marked.",
     "**Nose-probe staleness** (`lbl__nose_level_stale`) is inferred from exactly flat readings; the probe's "
     "CONT/HOLD mode is not recorded.",
+    "**Microwaves on is production** (`lbl__microwaves_on`, from the splitter temperature): polarizing can "
+    "start before the boosters come on (Jun 28 2024 19:04, ECL #5935), and those minutes are `production`, "
+    "not hold. L06 has no splitter data (calibration insert) and is taken as microwaves off.",
+    "**Saturated readings** (`lbl__sat_*`): a channel at its sensor's limit, where the true value is at or "
+    "beyond it (nose probe at 100 % or at/below 0 %, Fridge/100, separator and magnet return pressure, MagRet "
+    "bypass flow). Marked only; each twin decides how to treat them. Limits in `fridge_twin/dataset/saturation.py`.",
 ]
 
 NOSE_PROBE = [

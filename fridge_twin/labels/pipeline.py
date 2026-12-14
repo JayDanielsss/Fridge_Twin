@@ -14,6 +14,7 @@ from ..util import MIN, runs
 from .detect import Detection, Params, bridge, detect
 from .episodes import EpisodeParams, cut_episodes, load_quenches
 from .lhe import LheParams, operator_draw
+from .microwaves import microwaves_on
 from .logbook import extract_mentions, match_mentions, plain
 
 DEFAULT_LOADS = ("L06", "L07", "L08")
@@ -63,6 +64,7 @@ def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params
     pad = pd.Timedelta(hours=FRAME_PAD_H)
     frame = S.minute_frame(root, ld.start.min() - pad, ld.end.max() + pad)
     frame["pump"] = S.pump_states(root).reindex(frame.index).fillna("no data")
+    frame["microwaves"] = microwaves_on(S.splitter_temp(root, frame.index[0], frame.index[-1]).reindex(frame.index))
     det = detect(frame, params)
 
     fills = _ids(_assign_load(det.fills, ld), "F", 3, "fill_id")

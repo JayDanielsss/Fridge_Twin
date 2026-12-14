@@ -7,7 +7,7 @@ one kind (episodes, fills, non-fills, boil-off) never share a minute; `_paint` r
     excluded     inside a quench, atmosphere or data-gap exclusion (`EXCLUDED_REASONS`): not normal operation
     boiloff      boil-off cooling
     vapour_cooling  a warm fridge cooled with vapour (valve cracked, no liquid) before a fill
-    production   boosters on
+    production   boosters on, or microwaves on (even with the pumps in hold: Jay, 2026-12-13)
     pump_off     pump stack off (e.g. the Jun 18 / Jun 20 LCW shutdowns)
     no_data      pump-stack state unknown
     hold         everything else
@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from ..labels.detect import Params
+from ..labels.microwaves import in_production
 from ..util import in_intervals, run_lengths
 
 MODES = ("hold", "production", "boiloff", "vapour_cooling", "pump_off", "excluded", "no_data")
@@ -48,7 +49,7 @@ def _paint(out: pd.DataFrame, df: pd.DataFrame, cols: dict[str, str], overlap_ok
             out.loc[sel, dst] = getattr(r, src)
 
 
-def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame:
+def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series, microwaves: pd.Series | None = None) -> pd.DataFrame:
     out = pd.DataFrame(index=index)
     obj = ["lbl__episode_id", "lbl__episode_type", "lbl__fill_id", "lbl__fill_type", "lbl__non_fill_kind", "lbl__boiloff_id",
            "lbl__excluded_reason"]
@@ -67,7 +68,7 @@ def minute_labels(index: pd.DatetimeIndex, lab, pump: pd.Series) -> pd.DataFrame
     ex = lab.exclusions[lab.exclusions.reason.isin(EXCLUDED_REASONS)]
     excluded = in_intervals(index, ex.start, ex.end)
     out["lbl__mode"] = np.select(
-        [excluded, out.lbl__boiloff_id.notna(), out.lbl__non_fill_kind.eq("vapour_cooling"), p.eq("boosters"),
+        [excluded, out.lbl__boiloff_id.notna(), out.lbl__non_fill_kind.eq("vapour_cooling"), in_production(p, microwaves),
          p.eq("off"), p.eq("no data")],
         ["excluded", "boiloff", "vapour_cooling", "production", "pump_off", "no_data"], default="hold")
     return out
