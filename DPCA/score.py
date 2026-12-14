@@ -141,7 +141,7 @@ def clip_saturated(rec: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 def _rec_rows(m: DPCAModel, df: pd.DataFrame, X: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(reconstruction, truth) on the rows of the lagged matrix X."""
-    rec = reconstruct(m, X)
+    rec = clip_saturated(reconstruct(m, X))[0]  # the twin outputs the clipped reconstruction
     return rec, df.loc[rec.index, m.cols]
 
 
@@ -168,11 +168,11 @@ def twin_metrics(m: DPCAModel, df: pd.DataFrame, segments: pd.Series) -> pd.Data
     """Per channel (raw units): rmse of the reconstruction, rmse_persistence (true value one minute earlier
     as the guess, where that minute exists); per crossing sensor n_crossings, median_abs_error_min, n_missed."""
     rec, truth = _rec_rows(m, df, prepare(m, df, segments))
-    rmse = np.sqrt(((rec - truth) ** 2).mean())
     prev = df[m.cols].reindex(rec.index - MINUTE)
     prev.index = rec.index
-    ok = prev.notna()
-    pers = np.sqrt((((prev - truth) ** 2).where(ok)).mean())
+    ok = prev.notna().all(axis=1).to_numpy()  # one row set for both RMSEs
+    rmse = np.sqrt(((rec[ok] - truth[ok]) ** 2).mean())
+    pers = np.sqrt(((prev[ok] - truth[ok]) ** 2).mean())
     errs = _sensor_errors(df, rec)
     rows = {}
     for c in m.cols:

@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from DPCA.core import fit_model
+from DPCA.core import MINUTE, fit_model, prepare, reconstruct
 from DPCA.score import KEY_CHANNELS, choose_twin_k, clip_saturated, crossing_errors, twin_metrics, wet
 
 HX_BOT, HX_TOP, AP = "obs__heat_ex_bottom_ohm", "obs__heat_ex_top_ohm", "obs__ann_plate_top_ohm"
@@ -107,3 +107,35 @@ def test_choose_twin_k_reports_unmet_criterion():
     k, met, tab = choose_twin_k(df, cols, 0, seg, pd.Series(True, index=idx), k_max=2)
     assert (k, met) == (2, False)
     assert len(tab) == 2
+
+
+def test_twin_metrics_same_rows_at_l0():
+    df = _twin_df()
+    cols = [*KEY_CHANNELS]
+    df = df.drop(df.index[[100, 500]])  # the minutes after a gap have no t-1 row
+    seg = pd.Series("A", index=df.index)
+    m = fit_model(df, cols, 0, 1, seg, pd.Series(True, index=df.index))
+    t = twin_metrics(m, df, seg)
+    rec = clip_saturated(reconstruct(m, prepare(m, df, seg)))[0]
+    prev_ok = (df.index - MINUTE).isin(df.index)
+    assert not prev_ok.all()
+    truth = df[cols]
+    exp = np.sqrt(((rec[prev_ok] - truth[prev_ok]) ** 2).mean())
+    assert np.allclose(t.rmse, exp)
+    prev = df[cols].reindex(df.index - MINUTE).set_axis(df.index)[prev_ok]
+    assert np.allclose(t.rmse_persistence, np.sqrt(((prev - truth[prev_ok]) ** 2).mean()))
+
+
+def test_twin_metrics_scores_clipped_reconstruction():
+    df = _twin_df()
+    cols = [*KEY_CHANNELS]
+    seg = pd.Series(["A"] * 600 + ["B"] * 600, index=df.index)
+    a = (df["obs__fridge_100_torr"] - 50.0) / 10.0
+    df["obs__nose_lhe_pct"] = (90.0 + 15.0 * a).clip(upper=100.0)  # truth saturated at 100
+    m = fit_model(df, cols, 0, 1, seg, pd.Series(True, index=df.index))
+    raw = reconstruct(m, prepare(m, df, seg))
+    assert (raw["obs__nose_lhe_pct"] > 100.0).any()  # the unclipped reconstruction overshoots
+    clipped = raw.assign(obs__nose_lhe_pct=raw["obs__nose_lhe_pct"].clip(upper=100.0, lower=0.0))
+    expected = np.sqrt(((clipped["obs__nose_lhe_pct"] - df.loc[raw.index, "obs__nose_lhe_pct"]) ** 2).iloc[1:].mean())
+    t = twin_metrics(m, df, seg)
+    assert abs(t.loc["obs__nose_lhe_pct", "rmse"] - expected) < 1e-9
