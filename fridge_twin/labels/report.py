@@ -15,7 +15,7 @@ TIME_FMT = "%Y-%m-%d %H:%M"
 FILL_TABLE = ["fill_id", "load", "type", "mode", "start", "end", "duration_min", "nose_start_pct",
               "nose_end_pct", "max_run_turns", "max_bypass_turns", "reached_target", "overfill",
               "operator_lhe_drawn_L", "lhe_method", "magnet_slope_pre_L_per_h", "magnet_slope_post_L_per_h",
-              "magnet_fill_ids", "logbook_ids", "confidence", "episode_id", "flags"]
+              "magnet_fill_ids", "logbook_ids", "confidence", "episode_id", "flags", "review"]
 
 
 def _fmt(df: pd.DataFrame) -> pd.DataFrame:
@@ -32,7 +32,7 @@ def _fmt(df: pd.DataFrame) -> pd.DataFrame:
 def write_tables(lab: Labels, out: Path) -> dict[str, Path]:
     out.mkdir(parents=True, exist_ok=True)
     tables = {
-        "fills": lab.fills[FILL_TABLE],
+        "fills": lab.fills.reindex(columns=FILL_TABLE).fillna({"review": ""}),
         "non_fills": lab.non_fills,
         "boiloff": lab.boiloff,
         "episodes": lab.episodes,
@@ -107,7 +107,7 @@ def _checks(lab: Labels) -> pd.DataFrame:
 
 
 def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root: Path,
-                 argv: list[str]) -> Path:
+                 argv: list[str], review_path: Path | None = None) -> Path:
     f = lab.fills
     nf = lab.non_fills
     m = lab.mentions
@@ -121,12 +121,14 @@ def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root
         "## Counts per load and type\n",
         "Production-mode fills are labelled (they are real fills) but fall outside the phase-1 episodes.\n",
         md_table(_counts(lab)),
+        "## Human review applied\n",
+        _review_section(lab, review_path),
         "## Checks from the issue\n",
         md_table(_checks(lab)),
         "## Fills\n",
         md_table(f[["fill_id", "load", "type", "mode", "start", "end", "nose_start_pct", "nose_end_pct",
                "max_run_turns", "max_bypass_turns", "reached_target", "overfill", "operator_lhe_drawn_L",
-               "logbook_ids", "confidence", "episode_id"]]),
+               "logbook_ids", "confidence", "episode_id"]].assign(review=lab.fills.reindex(columns=["review"]).fillna("")["review"])),
         "Cold fills that reach Heat-Ex Top do so by design (`overfill` is False); a top-up that reaches "
         "Heat-Ex Top is flagged as an overfill: liquid past a top-up's target (Heat-Ex Bottom) is only seen when it "
         "reaches Heat-Ex Top, the next sensor up.\n",
@@ -182,6 +184,91 @@ def write_report(lab: Labels, out: Path, rag_answers: dict[str, dict], data_root
     path = out / "report.md"
     path.write_text("\n".join(parts))
     return path
+
+
+REVIEW_ACTION_NOTES = {
+    "excluded": "dropped from the labels (an unmatched logbook mention is kept in logbook_mentions.csv as "
+                "`excluded_by_review` and is no longer asked about)",
+    "relabelled": "kind changed (and the times, if given); moved to another table when the family changed",
+    "corrected": "start and/or end replaced",
+    "ok": "confirmed as labelled",
+    "unsure": "nothing applied; kept and listed under needs human confirmation",
+    "wrong": "marked wrong with no corrected time or kind: ambiguous, so nothing applied; kept and listed under "
+             "needs human confirmation",
+    "not_applied": "could not be applied (orphan, no live event with that id and start, bad time or kind)",
+    "outside_loads": "row for a load not labelled in this run",
+}
+
+
+def _review_section(lab: Labels, review_path: Path | None) -> str:
+    log = lab.review_log
+    if log is None:
+        return ("_Not applied_: these are the detector's raw labels (`--no-review`, or no review file).\n")
+    from .apply_review import ACTIONS
+    out = [f"Applied `{review_path}` after detection (overrides after detect): LHe draws, episodes and the cases "
+           "below use the reviewed labels; `review.csv` and the plots stay keyed on the detector's ids and start "
+           "times. Ids are the detector's and are not renumbered after drops; a relabelled event keeps its id "
+           "(so a fill can have an N or M id). Reviewed fills (ok, corrected, relabelled) have confidence "
+           "`reviewed`; the tables' `review` column says what was done.\n"]
+    counts = log.action.value_counts()
+    out.append(md_table(pd.DataFrame([dict(action=a, rows=int(counts.get(a, 0)), meaning=REVIEW_ACTION_NOTES[a])
+                                      for a in ACTIONS])))
+    out.append(_before_after(lab))
+    ch = log[log.action.isin(["relabelled", "corrected"])]
+    out.append(f"### Corrections ({len(ch)})\n")
+    if len(ch):
+        out.append(md_table(pd.DataFrame(dict(
+            id=ch.id, load=ch.load, action=ch.action,
+            old=ch.kind + " " + ch.start + "-" + ch.end.str[-5:],
+            new=[f"{k or kind} {s or a}-{(e or b)[-5:]}" for k, kind, s, a, e, b in
+                 zip(ch.new_kind, ch.kind, ch.new_start, ch.start, ch.new_end, ch.end)],
+            note=ch.note))))
+    ov = _overlaps(lab)
+    out.append(f"### Reviewed events that now overlap another event ({len(ov)})\n")
+    out.append(md_table(ov, empty="_none_\n") + ("\nA corrected time can run into a neighbouring event; check these.\n"
+                                                 if len(ov) else ""))
+    for action, title in (("excluded", "Excluded"), ("unsure", "Unsure (flagged)"), ("wrong", "Wrong, no correction (flagged)"),
+                          ("not_applied", "Not applied")):
+        sub = log[log.action == action]
+        if len(sub):
+            out.append(f"### {title} ({len(sub)})\n")
+            out.append(md_table(sub[["id", "load", "kind", "start", "end", "verdict", "note", "detail"]]))
+    return "\n".join(out)
+
+
+def _overlaps(lab: Labels) -> pd.DataFrame:
+    """Pairs of labelled events (fills, reviewable non-fills, boil-off) sharing a minute, where one was reviewed."""
+    from .plots import REVIEW_KINDS
+    nf = lab.non_fills[lab.non_fills.kind.isin(REVIEW_KINDS)]
+    ev = pd.concat([lab.fills.assign(id=lab.fills.fill_id, kind=lab.fills.type + " (" + lab.fills["mode"] + ")"),
+                    nf.assign(id=nf.non_fill_id), lab.boiloff.assign(id=lab.boiloff.boiloff_id, kind="boiloff")])
+    ev = ev.reindex(columns=["id", "kind", "start", "end", "review"]).fillna({"review": ""}).sort_values("start")
+    rows = []
+    recs = list(ev.itertuples())
+    for i, a in enumerate(recs):
+        for b in recs[i + 1:]:
+            if b.start > a.end:
+                break
+            if a.review in ("corrected", "relabelled") or b.review in ("corrected", "relabelled"):
+                rows.append(dict(event=f"{a.id} {a.kind}", span=f"{a.start:%Y-%m-%d %H:%M}-{a.end:%m-%d %H:%M}",
+                                 overlaps=f"{b.id} {b.kind}", other_span=f"{b.start:%Y-%m-%d %H:%M}-{b.end:%m-%d %H:%M}"))
+    return pd.DataFrame(rows, columns=["event", "span", "overlaps", "other_span"])
+
+
+def _before_after(lab: Labels) -> str:
+    """Event counts per load and type, detector vs reviewed."""
+    rows = []
+    for l in lab.loads.load_id:
+        for name, x in (("detector", lab.raw), ("reviewed", lab)):
+            f = x.fills[x.fills.load == l]
+            nf = x.non_fills[(x.non_fills.load == l) & ~x.non_fills.kind.isin(["feed", "production_feed"])]
+            rows.append({"load": l, "labels": name,
+                         **{k: int(((f.type + " (" + f["mode"] + ")") == k).sum()) for k in
+                            ("top_up (hold)", "cold_fill (hold)", "top_up (production)", "cold_fill (production)")},
+                         "non-fills (reviewable)": len(nf), "boil-off": int((x.boiloff.load == l).sum()),
+                         "episodes": int((x.episodes.load == l).sum()),
+                         "hold fills in episodes": int(((f["mode"] == "hold") & (f.episode_id != "")).sum())})
+    return "### Counts, detector vs reviewed\n\n" + md_table(pd.DataFrame(rows))
 
 
 def _confirmations(amb: pd.DataFrame, answers: dict[str, dict]) -> str:

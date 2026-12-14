@@ -21,6 +21,8 @@ DEFAULT_LOADS = ("L06", "L07", "L08")
 FRAME_PAD_H = 12               # minutes read either side of the loads, so events at a load's edge are whole
 BOILOFF_LOG_BEFORE_H = 6       # logbook entries this long before a boil-off interval may describe it ...
 BOILOFF_LOG_AFTER_H = 12       # ... and this long after (end-of-shift summaries)
+LHE_COLUMNS = ["operator_lhe_drawn_L", "lhe_method", "magnet_slope_pre_L_per_h", "magnet_slope_post_L_per_h",
+               "magnet_fill_ids"]
 MAX_PLAUSIBLE_DRAW_L = 25.0    # a draw above this is asked about (L06-L08 medians: cold fill 14 L, top-up 4 L)
 BOILOFF_RE = re.compile(r"boil[- ]?off|vapou?rs?\b|equilibrium configuration|"
                         r"keep(?:ing)? (?:the )?(?:ammonia|fridge|target|nh3)[^.]{0,40}(?:cool|cold)|"
@@ -42,6 +44,13 @@ class Labels:
     ambiguous: pd.DataFrame
     magnet_fills: pd.DataFrame
     params: dict = field(default_factory=dict)
+    raw: Labels | None = None            # the detector's labels when a review was applied (else None: these are raw)
+    review_log: pd.DataFrame | None = None   # what the review did, row by row (apply_review.LOG_COLUMNS)
+
+    @property
+    def for_review(self) -> Labels:
+        """The labels review.csv and the review plots are keyed on: always the detector's (raw) ones."""
+        return self.raw if self.raw is not None else self
 
 
 def _assign_load(df: pd.DataFrame, loads: pd.DataFrame) -> pd.DataFrame:
@@ -59,37 +68,36 @@ def _ids(df: pd.DataFrame, prefix: str, width: int, col: str) -> pd.DataFrame:
 
 
 def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params: LheParams = LheParams(),
-          ep_params: EpisodeParams = EpisodeParams(), cache_dir: Path | None = None) -> Labels:
+          ep_params: EpisodeParams = EpisodeParams(), cache_dir: Path | None = None,
+          review: pd.DataFrame | None = None) -> Labels:
+    """Label the loads. With `review` (review.csv as read by `apply_review.load_review`), the human review is applied
+    after detection ("overrides after detect"); the returned labels are the reviewed ones and `.raw` holds the
+    detector's. Without it the labels are the detector's own (`.raw` is None)."""
     ld = S.target_loads(root, list(loads))
     pad = pd.Timedelta(hours=FRAME_PAD_H)
     frame = S.minute_frame(root, ld.start.min() - pad, ld.end.max() + pad)
     frame["pump"] = S.pump_states(root).reindex(frame.index).fillna("no data")
     frame["microwaves"] = microwaves_on(S.splitter_temp(root, frame.index[0], frame.index[-1]).reindex(frame.index))
-    det = detect(frame, params)
+    cache = (cache_dir / "logbook_entries.json") if cache_dir else None
+    entries = S.logbook_entries(root, cache)
+    entries = entries[(entries.date >= ld.start.min() - pad) & (entries.date <= ld.end.max() + pad)]
+    return label_frame(frame, ld, S.magnet_fills(root), entries, params, lhe_params, ep_params, review)
 
+
+def label_frame(frame: pd.DataFrame, ld: pd.DataFrame, mf: pd.DataFrame, entries: pd.DataFrame,
+                params: Params = Params(), lhe_params: LheParams = LheParams(),
+                ep_params: EpisodeParams = EpisodeParams(), review: pd.DataFrame | None = None) -> Labels:
+    """`build` on a minute frame already read (loads `ld`, magnet fills `mf`, logbook `entries`).
+
+    Order: detect -> ids, LHe, logbook -> episodes, cases: the raw labels. With a review: apply it to the raw
+    tables -> re-measure the changed events -> LHe and episodes again on the reviewed fills -> cases."""
+    det = detect(frame, params)
     fills = _ids(_assign_load(det.fills, ld), "F", 3, "fill_id")
     non_fills = _ids(_assign_load(det.non_fills, ld), "N", 3, "non_fill_id")
     boil = _ids(_assign_load(det.boiloff, ld), "B", 2, "boiloff_id")
-
-    # operator LHe draw
-    mf = S.magnet_fills(root)
-    spans = [(r.start, r.end + lhe_params.settle_min * MIN) for r in fills.itertuples()]
-    spans += [(r.start, r.end) for r in boil.itertuples()]
-    draws = []
-    for i, r in enumerate(fills.itertuples()):
-        others = [sp for j, sp in enumerate(spans) if j != i]
-        est = operator_draw(frame["mag_l"], r.start, r.end, mf, others, lhe_params)
-        draws.append(dict(operator_lhe_drawn_L=est.litres, lhe_method=est.method,
-                          magnet_slope_pre_L_per_h=est.slope_pre_l_per_h,
-                          magnet_slope_post_L_per_h=est.slope_post_l_per_h,
-                          magnet_fill_ids=est.magnet_fill_ids))
-    fills = pd.concat([fills, pd.DataFrame(draws, index=fills.index)], axis=1)
+    fills = _with_lhe(frame, fills, boil, mf, lhe_params)
 
     # logbook
-    cache = (cache_dir / "logbook_entries.json") if cache_dir else None
-    entries = S.logbook_entries(root, cache)
-    lo, hi = ld.start.min() - pad, ld.end.max() + pad
-    entries = entries[(entries.date >= lo) & (entries.date <= hi)]
     events = pd.concat([fills[["fill_id", "start", "end"]],
                         non_fills[non_fills.kind.isin(["stall", "no_response", "blip", "boiloff_transition", "production_kick",
                                                          "vapour_cooling"])]
@@ -105,7 +113,7 @@ def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params
     mentions.insert(0, "mention_id", [f"M{i + 1:03d}" for i in range(len(mentions))])
 
     def ids_for(event_id: str, kinds=("stated_time", "reference_time")):
-        hit = mentions[mentions.match_kind.isin(kinds) & mentions.matched_id.str.split(";").apply(
+        hit = mentions[mentions.match_kind.isin(kinds) & mentions.matched_id.fillna("").astype(str).str.split(";").apply(
             lambda xs: event_id in xs)]
         return "; ".join(dict.fromkeys(hit.entry))
 
@@ -114,18 +122,56 @@ def build(root: Path, loads=DEFAULT_LOADS, params: Params = Params(), lhe_params
     non_fills["logbook_ids"] = [ids_for(n) for n in non_fills.non_fill_id]
     boil["logbook_ids"] = [_boiloff_entries(entries, r.start, r.end) for r in boil.itertuples()]
 
-    # episodes
     quenches = load_quenches()
-    episodes, exclusions = cut_episodes(frame, ld, fills, boil, quenches, ep_params)
-    fills["episode_id"] = ""
-    for r in episodes.itertuples():
-        for fid in filter(None, r.fill_ids.split(";")):
-            fills.loc[fills.fill_id == fid, "episode_id"] = r.episode_id
+    raw = Labels(ld, frame, det, fills, non_fills, boil, pd.DataFrame(), pd.DataFrame(), mentions,
+                 pd.DataFrame(), mf, dict(detect=params, lhe=lhe_params, episodes=ep_params))
+    _episodes_and_cases(raw, quenches)
+    if review is None:
+        return raw
+    return reviewed(raw, review, quenches)
 
-    labels = Labels(ld, frame, det, fills, non_fills, boil, episodes, exclusions, mentions,
-                    pd.DataFrame(), mf, dict(detect=params, lhe=lhe_params, episodes=ep_params))
-    labels.ambiguous = find_ambiguous(labels, params)
-    return labels
+
+def reviewed(raw: Labels, review: pd.DataFrame, quenches: pd.DataFrame | None = None) -> Labels:
+    """The raw labels with the human review applied (see `apply_review`). The raw tables are not touched and stay
+    in `.raw`: review.csv is keyed on the detector's start times, so plots and review.csv must use them."""
+    from .apply_review import Tables, apply_review, remeasure, review_cases
+    p = raw.params
+    t, log = apply_review(Tables(raw.fills, raw.non_fills, raw.boiloff, raw.mentions), review, raw.loads)
+    t = remeasure(t, raw.frame, p["detect"])
+    fills = _with_lhe(raw.frame, t.fills, t.boiloff, raw.magnet_fills, p["lhe"])
+    lab = Labels(raw.loads, raw.frame, raw.detection, fills, t.non_fills, t.boiloff, pd.DataFrame(), pd.DataFrame(),
+                 t.mentions, pd.DataFrame(), raw.magnet_fills, p, raw=raw, review_log=log)
+    _episodes_and_cases(lab, load_quenches() if quenches is None else quenches)
+    lab.ambiguous = pd.concat([lab.ambiguous, review_cases(log)], ignore_index=True)
+    return lab
+
+
+def _with_lhe(frame: pd.DataFrame, fills: pd.DataFrame, boil: pd.DataFrame, mf: pd.DataFrame,
+              lhe_params: LheParams) -> pd.DataFrame:
+    """`fills` with the operator LHe draw columns (re)computed over each fill's own interval."""
+    fills = fills.drop(columns=[c for c in LHE_COLUMNS if c in fills]).reset_index(drop=True)
+    spans = [(r.start, r.end + lhe_params.settle_min * MIN) for r in fills.itertuples()]
+    spans += [(r.start, r.end) for r in boil.itertuples()]
+    draws = []
+    for i, r in enumerate(fills.itertuples()):
+        others = [sp for j, sp in enumerate(spans) if j != i]
+        est = operator_draw(frame["mag_l"], r.start, r.end, mf, others, lhe_params)
+        draws.append(dict(operator_lhe_drawn_L=est.litres, lhe_method=est.method,
+                          magnet_slope_pre_L_per_h=est.slope_pre_l_per_h,
+                          magnet_slope_post_L_per_h=est.slope_post_l_per_h,
+                          magnet_fill_ids=est.magnet_fill_ids))
+    return pd.concat([fills, pd.DataFrame(draws, index=fills.index, columns=LHE_COLUMNS)], axis=1)
+
+
+def _episodes_and_cases(lab: Labels, quenches: pd.DataFrame) -> None:
+    """Cut the episodes from `lab`'s fills and boil-off, tag each fill with its episode, find the ambiguous cases."""
+    lab.episodes, lab.exclusions = cut_episodes(lab.frame, lab.loads, lab.fills, lab.boiloff, quenches,
+                                                lab.params["episodes"])
+    lab.fills["episode_id"] = ""
+    for r in lab.episodes.itertuples():
+        for fid in filter(None, r.fill_ids.split(";")):
+            lab.fills.loc[lab.fills.fill_id == fid, "episode_id"] = r.episode_id
+    lab.ambiguous = find_ambiguous(lab, lab.params["detect"])
 
 
 def _boiloff_entries(entries: pd.DataFrame, start, end) -> str:

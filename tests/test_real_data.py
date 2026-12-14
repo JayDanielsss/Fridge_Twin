@@ -168,11 +168,11 @@ def test_review_app_relabels_the_kind(lab, tmp_path):
     import matplotlib
     matplotlib.use("Agg")
 
-    from fridge_twin.labels.plots import _write_review, events, read_review
-    from fridge_twin.labels.review import ReviewApp, relabel_kinds
+    from fridge_twin.labels.plots import _write_review, display_kinds, events, read_review
+    from fridge_twin.labels.review import ReviewApp
 
     ev = events(lab)
-    kinds = relabel_kinds(ev)
+    kinds = display_kinds(ev)
     assert {"top_up (hold)", "cold_fill (production)", "boiloff", "stall", "logbook_unmatched"} <= set(kinds)
     assert set(ev.kind) <= set(kinds)                          # every event's own kind can be picked
     _write_review(tmp_path, ev)

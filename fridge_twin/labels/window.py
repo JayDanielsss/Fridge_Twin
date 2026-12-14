@@ -17,8 +17,17 @@ Times are US Central and can be written as
 
 The proposed range is drawn as red lines over the current label. Plots go to
 `<out>/plots/adjust/<id>.png`, so the review close-ups in `plots/events/` are left as they are.
-`--save` writes the proposed range (and `--kind`, `--note`) into the event's row of `<out>/plots/review.csv`, the same file
-`python -m fridge_twin.labels.review` edits. The labelling pipeline does not read the corrected times yet.
+`--save` writes the proposed range (and `--kind`, `--note`, `--verdict`) into the event's row of
+`<out>/plots/review.csv`, the same file `python -m fridge_twin.labels.review` edits, so everything the review window
+does can be done here too:
+
+    python -m fridge_twin.labels.window F001 --verdict ok --save           # ok / wrong / unsure / exclude
+    python -m fridge_twin.labels.window F001 --clear-verdict --save
+    python -m fridge_twin.labels.window F001 --reset-times --save          # clear new_start / new_end
+    python -m fridge_twin.labels.window F027 --clear-kind --save           # undo a relabel
+
+For an event flagged "needs confirmation", the question put to the ELOG RAG and its cached answer
+(`<out>/rag_answers.json`) are printed.
 
 In `--show` mode, left-click anywhere (with zoom/pan off) to print the time under the cursor; every second
 click prints a ready-to-run command with the two clicked times as --start and --end.
@@ -27,8 +36,10 @@ click prints a ready-to-run command with the two clicked times as --start and --
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
+import textwrap
 from pathlib import Path
 
 import pandas as pd
@@ -75,6 +86,79 @@ def _interactive_backend() -> str:
     return "macosx" if sys.platform == "darwin" else "TkAgg"
 
 
+def draw_proposed(axes, new_start: pd.Timestamp | None, new_end: pd.Timestamp | None,
+                  label: tuple[pd.Timestamp, pd.Timestamp] | None = None) -> list:
+    """Draw a proposed range over the panels `axes` (axes[0] is the label strip): a red line and tag at each new
+    edge, and a red hatch over the proposed range on the data panels. The range uses the label's own edge
+    (`label` = (start, end)) where only one edge is new; without `label` it needs both edges. Returns the artists."""
+    marks, top = [], axes[0]
+    for t, word in ((new_start, "new start"), (new_end, "new end")):
+        if t is None:
+            continue
+        marks += [ax.axvline(t, color=PROPOSED, lw=1.6, zorder=4) for ax in axes]
+        marks.append(top.text(t, 3.45, f" {word} {t:%H:%M}", color=PROPOSED, fontsize=8, fontweight="bold",
+                              va="top", clip_on=True))
+    if new_start is None and new_end is None:
+        return marks
+    a = new_start if new_start is not None else (label[0] if label else None)
+    b = new_end if new_end is not None else (label[1] if label else None)
+    if a is not None and b is not None and a < b:
+        marks += [ax.axvspan(a, b, facecolor="none", edgecolor=PROPOSED, lw=0, hatch="\\\\", alpha=0.35,
+                             zorder=0.7) for ax in axes[1:]]
+    return marks
+
+
+def load_rag_answers(out: Path) -> dict[str, dict]:
+    """The cached ELOG RAG answers (`<out>/rag_answers.json`, keyed 'case_id::question'), or {} if none."""
+    path = Path(out) / "rag_answers.json"
+    try:
+        return json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def flag_reasons(lab, event_id: str, answers: dict[str, dict] | None = None) -> list[dict]:
+    """Why an event is flagged "needs confirmation": the needs_confirmation cases (`lab.ambiguous`) about it (its
+    own case, or a group case 'G-...' listing it), each with the RAG question and the cached answer (or None).
+    The same rule as `plots._flagged_ids`."""
+    amb = getattr(lab, "ambiguous", None)
+    if amb is None or not len(amb):
+        return []
+    out = []
+    for r in amb.itertuples():
+        members = {s.strip() for s in r.subject.split(",")} if r.case_id.startswith("G-") else set()
+        if r.case_id == event_id or event_id in members:
+            ans = (answers or {}).get(f"{r.case_id}::{r.question}")
+            out.append(dict(case_id=r.case_id, kind=r.kind, detail=r.detail, question=r.question,
+                            answer=ans["answer"].strip() if ans else None,
+                            asked_at=ans.get("asked_at", "") if ans else ""))
+    return out
+
+
+def flag_lines(reasons: list[dict], width: int = 135, max_cases: int = 2) -> list[str]:
+    """A short version of `flag_reasons` for under a plot: two lines per case (the question, the RAG answer)."""
+    lines = []
+    for c in reasons[:max_cases]:
+        lines.append(textwrap.shorten(f"⚑ {c['case_id']} ({c['kind']})  Q: {c['question']}", width, placeholder=" ..."))
+        a = " ".join(c["answer"].split()) if c["answer"] else "not asked yet (python -m fridge_twin.labels --ask-rag)"
+        lines.append(textwrap.shorten(f"    RAG: {a}", width, placeholder=" ..."))
+    if len(reasons) > max_cases:
+        lines.append(f"    ... {len(reasons) - max_cases} more case(s) in needs_confirmation.csv / report.md")
+    return lines
+
+
+def _print_flags(reasons: list[dict]) -> None:
+    print(f"needs confirmation ({len(reasons)} case(s)):")
+    for c in reasons:
+        print(f"  {c['case_id']} ({c['kind']}): {c['detail']}")
+        print(textwrap.fill(f"Q: {c['question']}", 110, initial_indent="    ", subsequent_indent="       "))
+        if c["answer"]:
+            a = textwrap.shorten(" ".join(c["answer"].split()), 1200, placeholder=" ... (full answer in report.md)")
+            print(textwrap.fill(f"RAG ({c['asked_at']}): {a}", 110, initial_indent="    ", subsequent_indent="       "))
+        else:
+            print("    RAG: not asked yet (python -m fridge_twin.labels --ask-rag)")
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     fixed, i = [], 0
@@ -95,9 +179,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--start", help="proposed new start, drawn in red")
     ap.add_argument("--end", help="proposed new end, drawn in red")
     ap.add_argument("--show", action="store_true", help="open an interactive window instead of only saving a PNG")
-    ap.add_argument("--save", action="store_true", help="write --start/--end (and --note) into <out>/plots/review.csv")
+    ap.add_argument("--save", action="store_true",
+                    help="write --start/--end, --kind, --note and the verdict flags into <out>/plots/review.csv")
     ap.add_argument("--note", default="", help="note stored with --save")
     ap.add_argument("--kind", help="relabel the event as this kind with --save (e.g. 'cold_fill (hold)', boiloff, stall)")
+    ap.add_argument("--clear-kind", action="store_true", help="undo a relabel with --save (clears new_kind)")
+    ap.add_argument("--verdict", choices=("ok", "wrong", "unsure", "exclude"),
+                    help="set the verdict with --save (exclude: drop this event from the labels)")
+    ap.add_argument("--clear-verdict", action="store_true", help="clear the verdict with --save")
+    ap.add_argument("--reset-times", action="store_true",
+                    help="clear new_start / new_end with --save (back to the label's own times)")
     ap.add_argument("--png", help="write the PNG here (default <out>/plots/adjust/<id>.png)")
     ap.add_argument("--data-root", help="Data_Analaysis folder (default: ../Data_Analaysis or $FRIDGE_TWIN_DATA)")
     ap.add_argument("--loads", nargs="+", default=list(DEFAULT_LOADS))
@@ -108,10 +199,18 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("give an event id, or both --from and --to")
     if args.save and not args.id:
         ap.error("--save needs an event id")
-    if args.save and not (args.start or args.end or args.kind or args.note):
-        ap.error("--save needs --start, --end, --kind or --note")
-    if args.kind and not args.save:
-        ap.error("--kind only takes effect with --save")
+    edits = {"--kind": args.kind, "--clear-kind": args.clear_kind, "--verdict": args.verdict,
+             "--clear-verdict": args.clear_verdict, "--reset-times": args.reset_times}
+    if args.save and not (args.start or args.end or args.note or any(edits.values())):
+        ap.error("--save needs --start, --end, --kind, --clear-kind, --note, --verdict, --clear-verdict or --reset-times")
+    for flag, val in edits.items():
+        if val and not args.save:
+            ap.error(f"{flag} only takes effect with --save")
+    for a, b in (("--kind", "--clear-kind"), ("--verdict", "--clear-verdict")):
+        if edits[a] and edits[b]:
+            ap.error(f"give {a} or {b}, not both")
+    if args.reset_times and (args.start or args.end):
+        ap.error("give --reset-times or --start/--end, not both")
 
     import matplotlib.dates as mdates
     import matplotlib.pyplot as plt
@@ -158,18 +257,7 @@ def main(argv: list[str] | None = None) -> int:
 
     fig = plot_window(lab, t0, t1, title, None, focus=focus, caption=caption)
     axes = fig.axes[:6]
-    top = axes[0]
-    for t, word in ((new_start, "new start"), (new_end, "new end")):
-        if t is None:
-            continue
-        for ax in axes:
-            ax.axvline(t, color=PROPOSED, lw=1.6, zorder=4)
-        top.text(t, 3.15, f" {word} {t:%H:%M}", color=PROPOSED, fontsize=8, fontweight="bold", va="bottom",
-                 clip_on=True)
-    if new_start is not None and new_end is not None:
-        for ax in axes[1:]:
-            ax.axvspan(new_start, new_end, facecolor="none", edgecolor=PROPOSED, lw=0, hatch="\\\\", alpha=0.35,
-                       zorder=0.7)
+    draw_proposed(axes, new_start, new_end, (ev.start, ev.end) if ev is not None else None)
 
     name = ev.id if ev is not None else f"window_{t0:%Y%m%d_%H%M}"
     png = Path(args.png) if args.png else out / "plots" / "adjust" / f"{name}.png"
@@ -178,25 +266,33 @@ def main(argv: list[str] | None = None) -> int:
     print(f"plot: {png}")
     if ev is not None:
         print(f"label: {ev.id} {ev.kind} {ev.start:{fmt}} -> {ev.end:{fmt}}  ({ev.summary})")
+        reasons = flag_reasons(lab, ev.id, load_rag_answers(out))
+        if reasons:
+            _print_flags(reasons)
     if new_start is not None or new_end is not None:
         s = f"{new_start:{fmt}}" if new_start is not None else "(unchanged)"
         e = f"{new_end:{fmt}}" if new_end is not None else "(unchanged)"
         print(f"proposed: {s} -> {e}")
     if args.save:
-        from .plots import events, set_review
+        from .plots import relabel_kinds, set_review
         fields = {k: f"{t:{fmt}}" for k, t in (("new_start", new_start), ("new_end", new_end)) if t is not None}
+        if args.reset_times:
+            fields.update(new_start="", new_end="")
         if args.kind:
-            from .review import relabel_kinds
-            kinds = relabel_kinds(events(lab))
-            if args.kind not in kinds:
+            kinds = relabel_kinds()
+            if args.kind != ev.kind and args.kind not in kinds:
                 raise SystemExit(f"not saved: unknown kind {args.kind!r}; one of: {', '.join(kinds)}")
             fields["new_kind"] = "" if args.kind == ev.kind else args.kind
+        if args.clear_kind:
+            fields["new_kind"] = ""
+        if args.verdict or args.clear_verdict:
+            fields["verdict"] = args.verdict or ""
         if args.note:
             fields["note"] = args.note
         try:
             set_review(out / "plots", ev.id, f"{ev.start:{fmt}}", **fields)
-        except (KeyError, FileNotFoundError) as exc:
-            raise SystemExit(f"not saved: {exc}")
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            raise SystemExit(f"not saved: {exc.args[0] if exc.args else exc}")
         print(f"saved: {out / 'plots' / 'review.csv'} ({ev.id}: {fields})")
 
     if args.show:

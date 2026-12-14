@@ -39,10 +39,17 @@ regenerating keeps them.
 `labels.review` opens a window that steps through the events (filters: `--todo`, `--flagged`,
 `--category fill|boiloff|non_fill|mention`, or ids) and saves to `review.csv` as you go: left/right click sets the
 new start/end, `[ ]` `{ }` nudge them by a minute, `1`/`2`/`3` give the verdict ok/wrong/unsure and move on, `4` (or `x`)
-marks the event *exclude* (drop it from the labels), `r` resets the times, `Esc` closes;
-the "relabel as" list on the right changes the event's kind (fill type and mode, boil-off, or a non-fill kind); a note box and a go-to box sit under the plot. `labels.window` draws one event (or any
-`--from`/`--to` window) into `plots/adjust/` with a proposed `--start`/`--end`; `--save` writes it (and `--kind`, `--note`) to
-`review.csv`. The pipeline does not apply the corrections yet.
+marks the event *exclude* (drop it from the labels), `r` resets the times, `Esc` closes (matplotlib's `q` and
+log-scale keys are off in this window);
+the "relabel as" list on the right changes the event's kind (fill type and mode, boil-off, or a non-fill kind); a note box and a go-to box sit under the plot.
+Moving the start of an unmatched logbook mention past its minute moves its end along. Anything that cannot be saved
+(e.g. a start after the end), and bad values read back from `review.csv`, are shown in red under the status line.
+For events flagged "needs confirmation", the RAG question and its cached answer are shown under the plot.
+
+`labels.window` is the command-line side of the same review: it draws one event (or any `--from`/`--to` window)
+into `plots/adjust/` with a proposed `--start`/`--end`, prints why the event is flagged (RAG question and answer),
+and with `--save` writes to `review.csv` everything the window can: `--start`/`--end`, `--reset-times`,
+`--kind`/`--clear-kind`, `--note`, `--verdict ok|wrong|unsure|exclude`, `--clear-verdict`.
 
 ## Episode dataset (phase 1, issue #2)
 
