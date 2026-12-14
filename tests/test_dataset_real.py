@@ -126,12 +126,11 @@ def test_jul6_false_full_reading_is_a_fault_and_dry(built):
     assert test.lbl__nose_level_fault.sum() > 500
 
 
-def test_heat_ex_top_faults_are_flagged_and_jun26_upticks_are_not(built):
+def test_heat_ex_top_wet_plateau_is_not_flagged(built):
+    """Jul 3 2024 18:30: Heat-Ex Top wet at ~1550 ohm, its chip's wet value; no fault column marks it."""
     _, _, _, test = built
-    assert test.lbl__heat_ex_top_fault.equals(test.obs__heat_ex_top_ohm > 1510.0)
-    assert test.lbl__heat_ex_top_fault.sum() > 50
-    w = test.loc[pd.Timestamp("2024-06-26 06:10", tz="America/Chicago"):pd.Timestamp("2024-06-26 06:45", tz="America/Chicago")]
-    assert not w.lbl__heat_ex_top_fault.any()          # ECL #5863 upticks stay below the limit
+    assert "lbl__heat_ex_top_fault" not in test
+    assert test.loc[pd.Timestamp("2024-07-03 18:30", tz="America/Chicago"), "obs__heat_ex_top_ohm"] > 1500
 
 
 def test_jul7_hold_staircase_is_stale(built):
