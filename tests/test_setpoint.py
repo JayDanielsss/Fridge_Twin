@@ -183,3 +183,25 @@ def test_shift_floor_comes_from_the_params():
     assert _tol(100.0, p) == pytest.approx(max(p.shift_rel * 100, p.shift_abs_torr))
     assert _tol(1.0, p) == pytest.approx(max(p.shift_rel * 1.0, p.shift_abs_low_torr))
     assert _tol(1.0, SetpointParams(shift_abs_low_torr=0.2)) == pytest.approx(0.2)
+
+
+def test_setpoint_at_t_depends_on_pressure_after_t():
+    """Why the set-point columns are NON_CAUSAL: changing only the future moves the value at an earlier minute."""
+    from fridge_twin.dataset.setpoint import NON_CAUSAL
+    p, g = _pid(300, 600, 2)
+    later = p.copy()
+    later[100:] += 20.0   # same first 100 minutes; the rest of the plateau sits 20 Torr higher (same segment)
+    a, _ = _run(p, g)
+    b, _ = _run(later, g)
+    assert a.act__gvb_p_setpoint_torr.iloc[50] == 600
+    assert b.act__gvb_p_setpoint_torr.iloc[50] == 620
+    assert a.ctx__temp_setpoint_k.iloc[50] != pytest.approx(b.ctx__temp_setpoint_k.iloc[50])
+    assert {"ctx__temp_setpoint_k", "ctx__temp_setpoint_conf", "act__gvb_p_setpoint_torr"} <= set(NON_CAUSAL)
+
+
+def test_non_causal_columns_are_flagged_in_columns_table():
+    from fridge_twin.dataset.build import columns_table
+    from fridge_twin.dataset.setpoint import NON_CAUSAL
+    t = columns_table().set_index("name")
+    assert set(t.index[t.non_causal]) == set(NON_CAUSAL)
+    assert t.loc[list(NON_CAUSAL), "description"].str.contains("NOT causal").all()

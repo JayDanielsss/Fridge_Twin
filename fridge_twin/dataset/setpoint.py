@@ -23,8 +23,10 @@
 Fridge pressure is the 100 Torr gauge below `FRIDGE_100_SWITCH_TORR` (better resolution), else the 1000 Torr gauge.
 
 **Not causal.** Whole-segment medians, centred rolling windows and the backward fill of the first segment mean
-the value at minute t depends on pressure after t. `ctx__temp_setpoint_k`, its confidence and
-`act__gvb_p_setpoint_torr` are labels for analysis, not observations or replayed context for a twin or a policy.
+the value at minute t depends on pressure after t (the mode, on GV-bypass motion up to ~7 min after t). The
+columns in `NON_CAUSAL` are labels for analysis, not observations or replayed context for a twin or a policy;
+`columns.csv` flags them in `non_causal`. (`ctx__temp_setpoint_*` keep their `ctx__` names, issue #19: a rename
+would change obs_select's `der__` inputs and the sibling EDA.)
 """
 
 from __future__ import annotations
@@ -37,6 +39,11 @@ import pandas as pd
 from .adapter import FRIDGE_100_SWITCH_TORR
 from .vapour import its90_t
 from ..util import equal_runs as _runs
+
+
+# Columns from `infer` whose value at minute t uses data after t: labels only, never observations or context.
+NON_CAUSAL: tuple[str, ...] = ("act__gvb_mode", "act__gvb_p_setpoint_torr", "ctx__temp_setpoint_k",
+                               "ctx__temp_setpoint_conf")
 
 
 @dataclass

@@ -102,8 +102,10 @@ def test_data_card_and_plots(built):
     out, paths, _, _ = built
     card = (out / "data_card.md").read_text()
     for s in ("Insert 5", "train", "test", "| L06", "| L07", "| L08", "Missing data", "SetpointParams",
-              "cold_fill"):
+              "cold_fill", "`non_causal`", "10 Torr above 100 Torr"):
         assert s in card, s
+    cols = pd.read_csv(out / "columns.csv")
+    assert set(cols.name[cols.non_causal]) >= {"ctx__temp_setpoint_k", "act__gvb_p_setpoint_torr"}
     for load in ("L06", "L07", "L08"):
         assert (out / "plots" / f"setpoint_{load}.png").exists()
 
