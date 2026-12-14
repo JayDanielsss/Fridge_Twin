@@ -12,7 +12,8 @@ from pathlib import Path
 
 from .. import sources as S
 from . import Context, train_windows
-from .report import valve_speed_section, write_outputs
+from .report import write_outputs
+from .speeds import valve_speed_section
 
 REPO = Path(__file__).resolve().parents[2]
 

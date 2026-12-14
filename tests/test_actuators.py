@@ -169,13 +169,18 @@ def test_never_reads_l08_or_test(tmp_path, monkeypatch):
     assert [w[0] for w in wins] == [pd.Timestamp("2024-06-05 15:21", tz=CENTRAL), pd.Timestamp("2024-06-10 13:02", tz=CENTRAL)]
     days = [f"2024-06-{d:02d}" for d in (4, 5, 10, 21, 22, 25, 26)] + ["2024-07-08"]
     for day in days:
-        write_day(root, "fridge_valve", day, [(f"{day} 12:00:00", 50, 0, 0, 0, 0), (f"{day} 12:00:02", 50, 0, 0, 0, 0)])
+        rows = [(f"{day} 12:00:00", 50, 0, 0, 0, 0), (f"{day} 12:00:02", 50, 0, 0, 0, 0)]
+        if day == "2024-06-05":                      # one real-looking ramp so the clock check has moving minutes
+            ramp = np.clip((np.arange(0, 300, 1.6) - 30) * 0.02, 0, 3)
+            rows = [(str(pd.Timestamp("2024-06-05 16:00:00") + pd.Timedelta(seconds=float(x))), 50, v, 0, v, 0)
+                    for x, v in zip(np.arange(0, 300, 1.6), ramp)]
+        write_day(root, "fridge_valve", day, rows)
         write_day(root, "GVBypass", day, [(f"{day} 12:00:00", 0.02), (f"{day} 12:00:02", 0.02)])
     ds = tmp_path / "ds"
     ds.mkdir()
-    idx = pd.date_range("2024-06-17", periods=5, freq="1min", tz=CENTRAL, name="t")
-    pd.DataFrame({"act__rv_pos_turns": 0.0}, index=idx).to_parquet(ds / "train.parquet")
-    pd.DataFrame({"act__rv_pos_turns": 0.0}, index=idx).to_parquet(ds / "test.parquet")
+    store = S.raw_cryo(root, "fridge_valve", "2024-06-05 16:00", "2024-06-05 16:06")["RV Pot"].resample("1min").mean()
+    pd.DataFrame({"act__rv_pos_turns": store}).to_parquet(ds / "train.parquet")
+    pd.DataFrame({"act__rv_pos_turns": store}).to_parquet(ds / "test.parquet")
 
     opened = []
     real_csv, real_pq = pd.read_csv, pd.read_parquet
@@ -193,3 +198,57 @@ def test_never_reads_l08_or_test(tmp_path, monkeypatch):
     c = pd.read_csv(out / "constants.csv")
     assert {"rv_speed_open", "gvb_speed_max", "valve_cmd_delay"} <= set(c.name)
     assert (c.status == "not_enough_data").all()
+
+
+# ------------------------------------------------------------------ gaps and the clock check
+
+def test_valve_move_not_built_across_a_gap():
+    raw = synthetic_valve()
+    gappy = raw[(raw.index < raw.index[0] + pd.Timedelta(seconds=90)) |
+                (raw.index > raw.index[0] + pd.Timedelta(hours=1))]                  # data missing mid-move, then settled
+    later = gappy.copy()
+    later.index = later.index + pd.Timedelta(hours=1)
+    later[["Run Valve", "RV Pot"]] = 3.0
+    both = pd.concat([gappy[gappy.index < gappy.index[0] + pd.Timedelta(seconds=90)], later.iloc[-50:]])
+    assert speeds.valve_moves(both, "Run Valve", "RV Pot").empty
+    assert len(speeds.valve_moves(raw, "Run Valve", "RV Pot")) == 1             # the same move without the gap
+
+
+def test_gvb_run_not_bridged_over_a_gap():
+    t = np.arange(0, 100, 1.6)
+    g = np.where(t < 50, 0.02, np.minimum(0.02 + (t - 50) * 0.01, 0.32))
+    t2 = np.arange(3700, 3800, 1.6)                                                  # an hour later, opening jumped
+    t = np.r_[t, t2]
+    g = np.r_[g, np.full(len(t2), 0.6)]
+    raw = pd.DataFrame({"GVBypass Opening": g}, index=pd.Timestamp("2024-06-17 01:00", tz=CENTRAL)
+                       + pd.to_timedelta(t, unit="s"))
+    m = speeds.gvb_moves(raw)
+    assert len(m) == 1 and m.d_turns.iloc[0] == pytest.approx(0.30, abs=0.02)
+    assert m.speed_turns_s.iloc[0] == pytest.approx(0.01, rel=0.15)
+
+
+def clock_series(shift_min=0):
+    raw = synthetic_valve(speed=0.02, total=600)["RV Pot"]
+    raw = raw.copy()
+    flat = pd.Series(0.0, index=raw.index[-1] + pd.to_timedelta(np.arange(1, 20000) * 1.6, unit="s"))
+    raw = pd.concat([raw, flat])                                                     # mostly a closed valve
+    store = raw.resample("1min").mean()
+    store.index = store.index + pd.Timedelta(minutes=shift_min)
+    return raw, store
+
+
+def test_clock_check_sees_a_slip_on_flat_data():
+    raw, store = clock_series(0)
+    assert speeds.clock_check(raw, store)["ok"]
+    raw, slipped = clock_series(2)
+    res = speeds.clock_check(raw, slipped)
+    assert not res["ok"]
+    assert res["median_abs_diff"] > 0.02
+    raw, far = clock_series(300)                                                     # a 5 h slip: nothing lines up at all
+    assert not speeds.clock_check(raw, far)["ok"]
+
+
+def test_clock_check_unverified_without_moving_minutes():
+    raw = pd.Series(0.0, index=pd.date_range("2024-06-17", periods=500, freq="1600ms", tz=CENTRAL))
+    res = speeds.clock_check(raw, raw.resample("1min").mean())
+    assert res["n_minutes"] == 0 and not res["ok"]

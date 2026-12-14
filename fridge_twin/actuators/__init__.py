@@ -3,17 +3,19 @@
     python -m fridge_twin.actuators            # outputs/dataset + raw cryo_control days -> outputs/actuators/
 
 Only the L06 and L07 loads are used (train split); L08 and `test.parquet` are never read.
-Modules: `speeds` (valve speeds), `constants` (constants.csv rows), `report` (report.md, plots).
+Modules: `speeds` (valve speeds and its report section), `constants` (constants.csv rows), `report` (joins sections).
+Each step module owns a `*_section(ctx) -> Section`; `__main__.STEPS` lists them and `report` stays generic.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
 from .. import sources as S
+from .constants import Constant
 
 TRAIN_LOADS = ("L06", "L07")
 
@@ -32,3 +34,16 @@ class Context:
     labels: Path                    # folder with the #3 labels
     out: Path                       # where this tool writes
     windows: list[tuple[pd.Timestamp, pd.Timestamp]]
+
+    def raw(self, subsystem: str) -> pd.DataFrame:
+        """Raw frames of every train window, joined (a day shared by two windows is read once)."""
+        df = pd.concat([S.raw_cryo(self.root, subsystem, a, b) for a, b in self.windows])
+        return df[~df.index.duplicated()].sort_index()
+
+
+@dataclass
+class Section:
+    """One step's contribution: a titled Markdown body and its rows of constants.csv."""
+    title: str
+    body: str                                   # Markdown below the title
+    constants: list[Constant] = field(default_factory=list)

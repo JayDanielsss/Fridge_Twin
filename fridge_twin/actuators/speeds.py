@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
-import numpy as np
-import pandas as pd
+from pathlib import Path
 
-from .constants import MIN_EVENTS, Constant
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+from ..util import md_table  # noqa: E402
+from . import Context, Section  # noqa: E402
+from .constants import MIN_EVENTS, Constant  # noqa: E402
+
+INK = "#333333"
+OPEN, CLOSE = "#257de0", "#ec4647"
 
 CMD_CHANGE = 0.002           # turns per sample above which the command is moving (it is exact, no noise)
 CMD_GAP_S = 4.0              # a command episode ends after this long without a change
 POT_MOVE = 0.02              # turns away from rest that count as first movement (pot noise is about +/-0.005)
+MAX_DT_S = 5.0               # a longer gap between samples is missing data: no move or run is built across it
 MAX_TRACK_S = 600.0          # a pot that has not reached the command within this long is not a clean move
 SINGLE_SPEED_TOL = 0.20      # open and close medians within this fraction share one speed
 GVB_NOISE = 0.004            # per-sample change below this is quantisation dither, not motion
@@ -40,7 +52,8 @@ def valve_moves(raw: pd.DataFrame, cmd_col: str, pot_col: str, min_step: float =
     valve = valve or cmd_col
     t = (raw.index - raw.index[0]).total_seconds().to_numpy() if len(raw) else np.array([])
     cmd, pot = raw[cmd_col].to_numpy(float), raw[pot_col].to_numpy(float)
-    moving = np.flatnonzero(np.abs(np.diff(cmd)) > CMD_CHANGE) + 1          # samples where the command differs from before
+    dt = np.diff(t)
+    moving = np.flatnonzero((np.abs(np.diff(cmd)) > CMD_CHANGE) & (dt <= MAX_DT_S)) + 1   # command differs from the previous sample
     episodes = []                                                           # (first, last) sample of each command episode
     for i in moving:
         if episodes and t[i] - t[episodes[-1][1]] <= CMD_GAP_S:
@@ -58,6 +71,8 @@ def valve_moves(raw: pd.DataFrame, cmd_col: str, pot_col: str, min_step: float =
         if not len(near):
             continue
         end = b + near[0]
+        if (np.diff(t[a - 1:end + 1]) > MAX_DT_S).any():                    # data missing inside the move
+            continue
         p0 = np.nanmedian(pot[max(0, a - 6):a])                              # rest value before the move
         p1 = np.nanmedian(pot[end:min(stop, end + 4)])
         d = p1 - p0
@@ -79,15 +94,17 @@ def valve_moves(raw: pd.DataFrame, cmd_col: str, pot_col: str, min_step: float =
 def gvb_moves(raw: pd.DataFrame, col: str = "GVBypass Opening", min_run: float = 0.02) -> pd.DataFrame:
     """Monotone runs of the GV-bypass opening of at least `min_run` turns (no command channel).
 
-    A run is consecutive samples that change by more than the dither `GVB_NOISE` in one direction (up to
+    Steps across a gap longer than `MAX_DT_S` are ignored and never bridged. A run is consecutive samples that change by more than the dither `GVB_NOISE` in one direction (up to
     `GVB_GAP` resting samples inside); speed = slope from the sample before the run to its last sample."""
     t = (raw.index - raw.index[0]).total_seconds().to_numpy() if len(raw) else np.array([])
     y = raw[col].to_numpy(float)
     dy = np.diff(y)
-    steps = np.flatnonzero(np.abs(dy) > GVB_NOISE)                           # dy[i] is the change into sample i + 1
+    dt = np.diff(t)
+    steps = np.flatnonzero((np.abs(dy) > GVB_NOISE) & (dt <= MAX_DT_S))      # dy[i] is the change into sample i + 1
     runs: list[list[int]] = []
     for i in steps:
-        if runs and np.sign(dy[i]) == np.sign(dy[runs[-1][1]]) and i - runs[-1][1] <= GVB_GAP + 1:
+        if (runs and np.sign(dy[i]) == np.sign(dy[runs[-1][1]]) and i - runs[-1][1] <= GVB_GAP + 1
+                and dt[runs[-1][1]:i + 1].max() <= MAX_DT_S):
             runs[-1][1] = i
         else:
             runs.append([i, i])
@@ -134,17 +151,116 @@ def speed_constants(moves: pd.DataFrame, gvb: pd.DataFrame) -> list[Constant]:
     ok = len(d) >= MIN_EVENTS
     rows.append(Constant("valve_cmd_delay", float(d.median()) if ok else nan, "s", len(d), _iqr(d) if ok else nan,
                          "command change to first pot movement (> 0.02 turns), median over all moves; "
-                         "resolution about 1.6 s", "measured" if ok else "not_enough_data"))
+                         "below the 1.6 s raw resolution: the command channel is itself a rate-limited ramp, "
+                         "so this is not an actuation lag", "measured" if ok else "not_enough_data"))
     return rows
+
+
+MOVING_STD = 0.05            # turns: a minute counts for the clock check only if the raw pot moved this much in it
+MIN_MOVING_MINUTES = 3
 
 
 def clock_check(raw_pot: pd.Series, store_pot: pd.Series, tol: float = 0.02) -> dict:
     """Raw samples averaged per minute against the store's 1-minute means of the same channel.
 
-    A UTC/Central slip would put the median difference far above noise (and every lag hours out)."""
+    Only minutes where the raw pot moved (std > `MOVING_STD`) are compared: a valve that sits closed for
+    most of the time gives a median difference near 0 even for a 5 h clock slip. With fewer than
+    `MIN_MOVING_MINUTES` such minutes the clock is unverified (`ok` False)."""
     mean = raw_pot.resample("1min").mean()
-    both = pd.concat([mean, store_pot], axis=1, join="inner").dropna()
+    moving = raw_pot.resample("1min").std() > MOVING_STD
+    both = pd.concat([mean, store_pot, moving.rename("moving")], axis=1, join="inner").dropna()
+    both = both[both["moving"].astype(bool)]
     diff = (both.iloc[:, 0] - both.iloc[:, 1]).abs()
     n = len(both)
     med = float(diff.median()) if n else float("nan")
-    return dict(n_minutes=n, median_abs_diff=med, tol=tol, ok=bool(n) and med < tol)
+    return dict(n_minutes=n, median_abs_diff=med, tol=tol, ok=n >= MIN_MOVING_MINUTES and med < tol)
+
+
+# --------------------------------------------------------------------------- report section
+
+def plot_valve_moves(moves: pd.DataFrame, example: pd.DataFrame | None, path: Path) -> None:
+    """Left: speed of every move per valve x direction. Right: the largest recorded move, command and pot."""
+    fig, (a, b) = plt.subplots(1, 2, figsize=(11, 4.2), constrained_layout=True)
+    rng = np.random.default_rng(0)
+    for i, (valve, direction) in enumerate([(v, d) for v in ("rv", "bv") for d in ("open", "close")]):
+        g = moves[(moves.valve == valve) & (moves.direction == direction)] if len(moves) else moves
+        if len(g):
+            a.scatter(i + rng.uniform(-0.15, 0.15, len(g)), g.speed_turns_s, s=14, alpha=0.6,
+                      color=OPEN if direction == "open" else CLOSE)
+            a.hlines(g.speed_turns_s.median(), i - 0.3, i + 0.3, color=INK, lw=2)
+    a.set_xticks(range(4), ["RV open", "RV close", "BV open", "BV close"])
+    a.set_ylabel("speed (turns/s)")
+    a.set_title("Valve speed per move (bar = median)", color=INK)
+    if example is not None and len(example):
+        s = (example.index - example.index[0]).total_seconds()
+        b.plot(s, example.iloc[:, 0], color=INK, lw=1, label="command")
+        b.plot(s, example.iloc[:, 1], color=OPEN, lw=1.5, label="pot")
+        b.set_xlabel(f"seconds from {example.index[0]:%Y-%m-%d %H:%M:%S}")
+        b.set_ylabel("turns")
+        b.legend(frameon=False)
+    b.set_title("Largest move", color=INK)
+    for ax in (a, b):
+        ax.spines[["top", "right"]].set_visible(False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def _summary(moves: pd.DataFrame) -> pd.DataFrame:
+    """Median, IQR and n of speed and delay per valve x direction."""
+    rows = []
+    for (valve, direction), g in moves.groupby(["valve", "direction"]):
+        s = g.speed_turns_s
+        rows.append(dict(valve=valve, direction=direction, n=len(g), median_turns_s=round(s.median(), 4),
+                         q25=round(s.quantile(0.25), 4), q75=round(s.quantile(0.75), 4),
+                         delay_median_s=round(g.delay_s.median(), 2)))
+    return pd.DataFrame(rows, columns=["valve", "direction", "n", "median_turns_s", "q25", "q75", "delay_median_s"])
+
+
+def valve_speed_section(ctx: Context) -> Section:
+    """Valve speeds (run, bypass, GV bypass) and the clock check, from the raw files of the train windows.
+
+    Writes valve_moves.csv and plots/valve_moves.png into `ctx.out`. Raises if the clock check fails or
+    cannot be made (the lags of every later step depend on it)."""
+    valve, gvb_raw = ctx.raw("fridge_valve"), ctx.raw("GVBypass")
+    moves = pd.concat([valve_moves(valve, cmd, pot, valve=tag)
+                       for tag, cmd, pot in (("rv", "Run Valve", "RV Pot"), ("bv", "Bypass Valve", "BV Pot"))],
+                      ignore_index=True)
+    gvb = gvb_moves(gvb_raw)
+    moves.to_csv(ctx.out / "valve_moves.csv", index=False)
+
+    store = pd.read_parquet(ctx.dataset / "train.parquet", columns=["act__rv_pos_turns"])["act__rv_pos_turns"]
+    clock = clock_check(valve["RV Pot"], store)
+    if not clock["ok"]:
+        raise RuntimeError(
+            f"Clock check failed: {clock['n_minutes']} moving minutes compared (need {MIN_MOVING_MINUTES}), raw RV Pot "
+            f"minute means differ from the store by a median of {clock['median_abs_diff']:.3f} turns "
+            f"(limit {clock['tol']}). A UTC/Central slip, or no overlap: the clock is unverified.")
+
+    example = None
+    if len(moves):
+        big = moves.loc[moves.d_turns.abs().idxmax()]
+        pair = ["Run Valve", "RV Pot"] if big.valve == "rv" else ["Bypass Valve", "BV Pot"]
+        example = valve.loc[big.t_cmd - pd.Timedelta(seconds=20):big.t_cmd + pd.Timedelta(seconds=90), pair]
+    plot_valve_moves(moves, example, ctx.out / "plots" / "valve_moves.png")
+
+    consts = speed_constants(moves, gvb)
+    gv = gvb.speed_turns_s
+    gv_row = (f"n = {len(gv)}, max {gv.max():.3f}, median {gv.median():.3f} turns/s (IQR "
+              f"{gv.quantile(0.25):.3f}-{gv.quantile(0.75):.3f})") if len(gv) else "no runs"
+    check = (f"{clock['n_minutes']} minutes where the pot moved, median |raw minute mean - store mean| = "
+             f"{clock['median_abs_diff']:.4f} turns (limit {clock['tol']}): OK")
+    mine = pd.DataFrame([vars(c) for c in consts if c.name.startswith(("rv_", "bv_", "valve_"))]).drop(columns=["unit"])
+    body = "\n".join([
+        f"Raw files: {len(valve)} fridge_valve and {len(gvb_raw)} GVBypass samples (about 1.6 s) from the "
+        "L06 + L07 days. A move is a command change of at least 0.2 turns; speed = 0.8 * |d pot| / (10-90 % time). "
+        "Gaps longer than 5 s between samples are never bridged.",
+        "", f"**Clock check (raw vs store, RV Pot):** {check}", "",
+        "### Run and bypass valves", "", md_table(_summary(moves), "_no moves_\n"),
+        "The command channel is itself a rate-limited ramp, and the pot is already moving at the first changed "
+        "command sample. So `valve_cmd_delay` is 0 s here: it is below the 1.6 s raw resolution and is **not** an "
+        "actuation lag. The valve speed equals the command's ramp rate.", "",
+        "### Constants", "", md_table(mine), "",
+        "### GV bypass (no command channel)", "", gv_row + ". The max is the motor speed.", "",
+        "![valve moves](plots/valve_moves.png)", ""])
+    return Section("Valve speeds", body, consts)
