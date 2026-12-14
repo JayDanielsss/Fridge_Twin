@@ -895,7 +895,7 @@ def test_rise_and_settle_synthetic():
     from fridge_twin.actuators import pid
     df, seg = one_step()
     st = pid.pid_steps(df, seg)
-    assert list(st.columns) == ["step_id", "t", "sp_from", "sp_to", "rise_min", "settle_min", "overshoot_pct", "saturated"]
+    assert list(st.columns) == ["step_id", "t", "sp_from", "sp_to", "rise_min", "settle_min", "overshoot_pct", "saturated", "settle_censored"]
     assert len(st) == 1 and st.sp_from.iloc[0] == 10.0 and st.sp_to.iloc[0] == 100.0
     assert st.t.iloc[0] == df.index[60]
     assert abs(st.rise_min.iloc[0] - 10 * np.log(9)) <= 1.5                    # 10 -> 90 %: tau ln 9
@@ -982,6 +982,58 @@ def test_instabilities_are_the_top_5_percent_of_amplitude():
     df, seg = saw_frame([0.01] * 19 + [0.1])
     inst = pid.instabilities(df, seg)
     assert list(inst.segment_id) == ["S019"] and inst.nose_pct_median.iloc[0] == 70.0
+
+
+def test_large_segments_are_ten_times_the_median_amplitude():
+    from fridge_twin.actuators import pid
+    saw = pd.DataFrame({"segment_id": [f"S{i:03d}" for i in range(8)], "period_min": 8.0,
+                        "amplitude_turns": [0.010] * 5 + [0.2, 0.15, 0.09], "nose_pct_median": 100.0})
+    assert list(pid.large_segments(saw).segment_id) == ["S005", "S006"]        # 0.09 is under 10 x 0.010
+    assert pid.large_segments(saw.iloc[:2]).empty                              # fewer than 3 segments: no median to speak of
+
+
+def test_pid_confirm_line_lists_every_large_segment_not_only_the_top_5_percent():
+    from fridge_twin.actuators import pid
+    inst = pd.DataFrame({"segment_id": ["S072"], "amplitude_turns": [0.235], "nose_pct_median": [100.0]})
+    large = pd.DataFrame({"segment_id": ["S014", "S057", "S072"], "amplitude_turns": [0.19, 0.22, 0.235],
+                          "nose_pct_median": [100.0, 97.8, 100.0]})
+    line = pid.confirm_line(19, inst, large, median_amp=0.0099)
+    assert line.startswith("PID instability episodes (relative, top 5 % of 19 segments): 1,")
+    assert "S014" in line and "S057" in line and "S072" in line and "10 x the median" in line
+    assert "dither" in line and "0.190 to 0.235" in line and "98 to 100 %" in line
+
+
+def test_pid_report_sorts_the_sawtooth_table_and_says_most_sit_at_the_dither(tmp_path):
+    s = pid_section_body(tmp_path, [0.01, 0.2, 0.01, 0.01, 0.03, 0.01])
+    table = s.body.split("### Sawtooth per segment")[1].split("###")[0]
+    ids = [ln.split("|")[1].strip() for ln in table.splitlines() if ln.startswith("| S")]
+    assert ids[0] == "S001" and ids[1] == "S004" and len(ids) == 6             # largest amplitude first
+    assert "dither" in s.body and "Most segments" in s.body
+    assert "S001" in s.confirm[0]
+
+
+def test_saw_interpolation_is_limited(monkeypatch):
+    from fridge_twin.actuators import pid
+    seen = {}
+    real = pd.Series.interpolate
+    monkeypatch.setattr(pd.Series, "interpolate", lambda self, *a, **k: (seen.update(k), real(self, *a, **k))[1])
+    pid._saw_one(pd.Series(np.sin(np.arange(120) / 3.0), index=minute_index(120)))
+    assert seen.get("limit") == 5
+
+
+def test_censored_settling_time_is_nan_and_flagged():
+    from fridge_twin.actuators import pid
+    n = 400
+    m = np.arange(n) - 60
+    ramp = np.where(m < 239, 10.0, 100.0)                                       # reaches the band only at the window end (240 min)
+    df = pid_frame(ramp, np.full(n, 0.1))
+    seg = pid_segments([("L06", 0, 59, "pid", 10.0, "high"), ("L06", 60, 399, "pid", 100.0, "high")])
+    st = pid.pid_steps(df, seg)
+    assert "settle_censored" in st.columns
+    assert np.isnan(st.settle_min.iloc[0]) and bool(st.settle_censored.iloc[0])
+    df2, seg2 = one_step()
+    ok = pid.pid_steps(df2, seg2)
+    assert ok.settle_min.iloc[0] < 100 and not bool(ok.settle_censored.iloc[0])
 
 
 def steps_frame(rise_lo, rise_hi, settle_lo, settle_hi, n=4):

@@ -24,6 +24,7 @@ from ..dataset.setpoint import fridge_pressure  # noqa: E402
 from ..util import CENTRAL, MIN, in_intervals, md_table, true_runs  # noqa: E402
 from . import TRAIN_LOADS, Context, Section  # noqa: E402
 from .constants import MIN_EVENTS, Constant  # noqa: E402
+from .speeds import GVB_NOISE  # noqa: E402
 
 CONF_RANK = {"medium": 1, "high": 2}           # `low` and `transition` never qualify
 GAP_MAX_MIN = 30                               # a step needs the previous segment to end within this many minutes
@@ -40,7 +41,9 @@ BAND_SPLIT_TORR = 50.0                         # set-point bands for the constan
 BAND_DIFF = 0.5                                # bands are split only if their medians differ by more than 50 %
 INSTAB_PCT = 5                                 # instabilities flag the top this-many percent of segments by amplitude
 NOSE_HIGH_PCT = 95.0                           # a flagged episode at or above this nose level does not match "nose level dropped"
-STEP_COLS = ["step_id", "t", "sp_from", "sp_to", "rise_min", "settle_min", "overshoot_pct", "saturated"]
+SAW_INTERP_LIMIT = 5                           # minutes of gap bridged by interpolation in the sawtooth; longer gaps are left out
+LARGE_FACTOR = 10                              # a segment is large when its amplitude is above this times the median segment amplitude
+STEP_COLS = ["step_id", "t", "sp_from", "sp_to", "rise_min", "settle_min", "overshoot_pct", "saturated", "settle_censored"]
 SAW_COLS = ["segment_id", "period_min", "amplitude_turns", "nose_pct_median"]
 
 
@@ -91,7 +94,7 @@ def _one_step(p: pd.Series, valve: pd.Series, t: pd.Timestamp, end: pd.Timestamp
               limits: tuple[float, float]) -> dict:
     base = p[t - BASELINE_MIN * MIN:t - MIN].median()
     win = p[t:min(end, t + WINDOW_MAX_MIN * MIN)].dropna()
-    out = dict(rise_min=np.nan, settle_min=np.nan, overshoot_pct=np.nan, saturated=False)
+    out = dict(rise_min=np.nan, settle_min=np.nan, overshoot_pct=np.nan, saturated=False, settle_censored=False)
     delta = sp_to - base
     band = max(BAND_PCT * abs(sp_to), BAND_TORR)
     if np.isnan(base) or len(win) < 2 or abs(delta) <= band:
@@ -108,6 +111,8 @@ def _one_step(p: pd.Series, valve: pd.Series, t: pd.Timestamp, end: pd.Timestamp
     out["overshoot_pct"] = float(max(0.0, ((win - sp_to) * np.sign(delta)).max() / abs(delta) * 100))
     until = t + (out["settle_min"] if not np.isnan(out["settle_min"]) else SAT_HORIZON_MIN) * MIN
     out["saturated"] = _saturated(valve[t:min(until, t + SAT_HORIZON_MIN * MIN)].dropna(), limits)
+    if out["settle_min"] >= (win.index[-1] - t) / MIN - 1:                    # outside to the last minute of the window: the
+        out["settle_min"], out["settle_censored"] = np.nan, True              # data ends before it settles, so no time is measured
     return out
 
 
@@ -128,7 +133,9 @@ def _step_rows(df: pd.DataFrame, segments: pd.DataFrame, min_conf: str) -> list[
 
 def pid_steps(df: pd.DataFrame, segments: pd.DataFrame, min_conf: str = "medium") -> pd.DataFrame:
     """One row per set-point step: rise (10 -> 90 %), settling (last time outside the band, to the end of the segment),
-    overshoot and whether the valve sat at a limit; NaN timings where the step never got there."""
+    overshoot and whether the valve sat at a limit; NaN timings where the step never got there. A settling time that
+    reaches the end of its window (outside the band until the last minute or the one before) is censored: NaN, with
+    `settle_censored` True."""
     p, valve = _pressure(df), _grid(df["act__gvb_pos_turns"])
     limits = valve_limits(df, segments, min_conf)
     rows = []
@@ -141,7 +148,7 @@ def pid_steps(df: pd.DataFrame, segments: pd.DataFrame, min_conf: str = "medium"
 
 def _saw_one(v: pd.Series) -> tuple[float, float]:
     """(period, robust peak-to-peak: 5th to 95th percentile) of the valve minus its 61 min rolling median; the period is the FFT peak within SAW_PERIOD_RANGE."""
-    v = v.interpolate(limit_area="inside").dropna()
+    v = v.interpolate(limit_area="inside", limit=SAW_INTERP_LIMIT).dropna()
     if len(v) < SAW_MIN_MIN - SAW_SKIP_MIN:
         return np.nan, np.nan
     y = (v - v.rolling(SAW_TREND_MIN, center=True, min_periods=1).median()).to_numpy()
@@ -175,6 +182,15 @@ def instabilities(df: pd.DataFrame, segments: pd.DataFrame, min_conf: str = "med
     return saw[saw.amplitude_turns > saw.amplitude_turns.quantile(1 - INSTAB_PCT / 100)].reset_index(drop=True)
 
 
+def large_segments(saw: pd.DataFrame) -> pd.DataFrame:
+    """The sawtooth rows with amplitude above `LARGE_FACTOR` times the median segment amplitude (needs 3 or more segments).
+    Unlike `instabilities` this is absolute to the load: a calm load has none."""
+    saw = saw.dropna(subset=["amplitude_turns"])
+    if len(saw) < MIN_EVENTS:
+        return saw.iloc[0:0]
+    return saw[saw.amplitude_turns > LARGE_FACTOR * saw.amplitude_turns.median()].reset_index(drop=True)
+
+
 def _range(lo: float, hi: float, fmt: str, unit: str) -> str:
     """One value when lo == hi, else 'lo to hi'."""
     return f"{lo:{fmt}}{unit}" if lo == hi else f"{lo:{fmt}} to {hi:{fmt}}{unit}"
@@ -193,13 +209,24 @@ def nose_clause(inst: pd.DataFrame) -> str:
     return f"In L06+L07 the flagged episodes occurred at {where}, so some are consistent with a dropping nose level."
 
 
-def confirm_line(n_segments: int, inst: pd.DataFrame) -> str:
+def confirm_line(n_segments: int, inst: pd.DataFrame, large: pd.DataFrame | None = None, median_amp: float = np.nan) -> str:
+    """The relative top-5 % flag, and (with `large`) every segment above `LARGE_FACTOR` times the median amplitude `median_amp`."""
     out = f"PID instability episodes (relative, top {INSTAB_PCT} % of {n_segments} segments): {len(inst)}"
-    if not len(inst):
+    if len(inst):
+        nose = inst.nose_pct_median.dropna()
+        nose_txt = f"nose level {_range(nose.min(), nose.max(), '.0f', ' %')}" if len(nose) else "nose level unknown"
+        out += f", amplitude {_range(inst.amplitude_turns.min(), inst.amplitude_turns.max(), '.3f', ' turns')}, {nose_txt}"
+    if large is None:
         return out
-    nose = inst.nose_pct_median.dropna()
-    nose_txt = f"nose level {_range(nose.min(), nose.max(), '.0f', ' %')}" if len(nose) else "nose level unknown"
-    return out + f", amplitude {_range(inst.amplitude_turns.min(), inst.amplitude_turns.max(), '.3f', ' turns')}, {nose_txt}"
+    base = (f"the median segment amplitude is {median_amp:.3f} turns, {median_amp / GVB_NOISE:.1f} x the {GVB_NOISE:g}-turn dither, "
+            "so most segments sit at the dither level")
+    if not len(large):
+        return f"{out}; {base}; no segment is above {LARGE_FACTOR} x the median"
+    nose = large.nose_pct_median.dropna()
+    nose_txt = f", nose level {_range(nose.min(), nose.max(), '.0f', ' %')}" if len(nose) else ""
+    return (f"{out}; {base}; {len(large)} segments are above {LARGE_FACTOR} x the median ({', '.join(large.segment_id)}: amplitude "
+            f"{_range(large.amplitude_turns.min(), large.amplitude_turns.max(), '.3f', ' turns')}{nose_txt}): comparable episodes, "
+            "not only the top-5 % flag")
 
 
 # --------------------------------------------------------------------------- constants
@@ -292,6 +319,8 @@ def pid_section(ctx: Context) -> Section:
     free = steps[~steps.saturated.astype(bool)]
     shown = steps.assign(t=pd.to_datetime(steps.t, utc=True).dt.tz_convert(CENTRAL).dt.strftime("%Y-%m-%d %H:%M")).round(1)
     sawn = saw.dropna(subset=["amplitude_turns"])
+    large = large_segments(saw)
+    med_amp = float(sawn.amplitude_turns.median()) if len(sawn) else float("nan")
     body = "\n".join([
         f"Train data only (L06 + L07). The environment's PID is an ideal tracker: pressure moves to the set point with the "
         f"dynamics below, and the valve stops at its observed limits. A step is a change of the inferred set point to a "
@@ -303,22 +332,29 @@ def pid_section(ctx: Context) -> Section:
         f"within {SAT_TOL_TURNS} turns of its max or of 0 for {SAT_RUN_MIN} min in a row before settling (at most "
         f"{SAT_HORIZON_MIN} min). Constants use unsaturated steps only.", "",
         f"### Steps: {len(steps)} found, {len(timed)} with a rise and a settling time, {len(free)} unsaturated", "",
+        f"{int(steps.settle_censored.sum())} settling times ran to the end of their window (the step was still outside the band in "
+        "its last minute): they are censored, left blank and flagged `settle_censored`, not counted as a settling time.", "",
         md_table(shown.drop(columns="step_id")),
         "![pid steps](plots/pid_steps.png)", "",
         "### Valve limits", "",
         f"Observed in {n_seg} pid segments: min {limits[0]:.3f}, max {limits[1]:.3f} turns. The tracker stops there.", "",
         "### Gap to an ideal tracker (documented, not emulated)", "",
-        f"In hold the real valve was not still: over {len(sawn)} pid segments of at least {SAW_MIN_MIN} min the valve "
-        f"oscillates with a median period of {sawn.period_min.median():.1f} min (FFT peak of the detrended valve, "
-        f"{SAW_PERIOD_RANGE[0]:g} to {SAW_PERIOD_RANGE[1]:g} min) and a median peak-to-peak (5th-95th percentile) amplitude of "
-        f"{sawn.amplitude_turns.median():.3f} turns (max {sawn.amplitude_turns.max():.3f})."
-        if len(sawn) else "No pid segment is long enough for a sawtooth estimate.", "",
-        f"Instability episodes (segments above the 95th percentile of oscillation amplitude, {len(inst)}):", "",
+        (f"Over {len(sawn)} pid segments of at least {SAW_MIN_MIN} min the valve oscillation has a median period of "
+         f"{sawn.period_min.median():.1f} min (FFT peak of the detrended valve, {SAW_PERIOD_RANGE[0]:g} to "
+         f"{SAW_PERIOD_RANGE[1]:g} min) and a median peak-to-peak (5th-95th percentile) amplitude of {med_amp:.3f} turns, "
+         f"{med_amp / GVB_NOISE:.1f} x the {GVB_NOISE:g}-turn quantisation dither. Most segments sit at the dither level: the valve "
+         f"was close to still in hold. {len(large)} of {len(sawn)} are above {LARGE_FACTOR} x the median "
+         f"({', '.join(large.segment_id) or 'none'}); the largest amplitude is {sawn.amplitude_turns.max():.3f} turns."
+         if len(sawn) else "No pid segment is long enough for a sawtooth estimate."), "",
+        "### Sawtooth per segment (largest amplitude first)", "",
+        md_table(sawn.sort_values("amplitude_turns", ascending=False).round(3), "_none_\n"),
+        f"### Instability episodes (top {INSTAB_PCT} % by amplitude, {len(inst)})", "",
         md_table(inst.round(3)), "",
         f"Instabilities are relative: they flag the top {INSTAB_PCT} % of segments by oscillation amplitude, whatever the amplitude "
-        f"(a calm load still has its top {INSTAB_PCT} %), so read the amplitudes, not the count.", "",
+        f"(a calm load still has its top {INSTAB_PCT} %), so read the amplitudes, not the count. The confirm list therefore also "
+        f"names every segment above {LARGE_FACTOR} x the median amplitude.", "",
         "The logs describe the PID going unstable as the nose level dropped and being re-tuned repeatedly; the table "
         f"gives the nose level of each episode. {nose_clause(inst)} A fitted PI controller with deadband and rate limit is a follow-up.", "",
         "### Constants", "", md_table(pd.DataFrame([vars(c) for c in const])[["name", "value", "unit", "n_events", "spread", "status"]].round(3))])
-    confirm = [confirm_line(len(sawn), inst)]
+    confirm = [confirm_line(len(sawn), inst, large, med_amp)]
     return Section("PID: ideal tracker and its gap", body, const, confirm)
