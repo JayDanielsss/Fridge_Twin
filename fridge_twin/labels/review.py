@@ -23,6 +23,7 @@ Keys
   [ ]   { }             move the new start / new end 1 minute earlier / later
   r                     reset the times to the label's own (clears new_start / new_end)
   0                     clear the verdict
+  d                     show the definitions window (event-id letters and every label kind; it also opens at start)
   Esc                   close the window (everything is already saved); while typing in a box, leave the box
 The "relabel as" list on the right changes the event's kind (e.g. a top-up that was a cold fill, a stall that was a
 fill, or an unmatched logbook mention that marks a missed fill: set its times, then pick its kind); picking the
@@ -55,12 +56,21 @@ ERROR = "#d03b3b"
 VERDICT_COLOR = {"ok": "#008a17", "wrong": "#d03b3b", "unsure": "#c77c00", "exclude": "#6a4ce2", "": "#666666"}
 CATEGORIES = {"fill": ("top_up", "cold_fill"), "boiloff": ("boiloff",), "non_fill": ("non_fill",),
               "mention": ("mention",)}
-OUR_KEYS = {"1", "2", "3", "4", "x", "0", "n", "b", "left", "right", "[", "]", "{", "}", "r", "escape"}
+OUR_KEYS = {"1", "2", "3", "4", "x", "0", "n", "b", "left", "right", "[", "]", "{", "}", "r", "d", "escape"}
 VERDICT_KEYS = {"1": "ok", "2": "wrong", "3": "unsure", "4": "exclude", "x": "exclude"}
 # matplotlib's default keys that would close the window (q) or wreck the panels (log scale) are switched off too
 DROPPED_KEYMAPS = ("keymap.quit", "keymap.quit_all", "keymap.xscale", "keymap.yscale")
 ONE_MIN = pd.Timedelta(minutes=1)
-CAPTION_LINES = 8  # lines of text under the plot (flag reasons first, then the logbook lines)
+CAPTION_LINES = 8  # at most this many lines of text under the plot (flag reasons first, then the logbook lines)
+STATUS_LINES, MESSAGE_LINES = 3, 2  # room kept for the status and the red message, so the plot does not jump
+HINT = ("click: L = new start, R = new end  ·  1 ok  2 wrong  3 unsure  4 exclude  0 no verdict  ·  n / b next / prev"
+        "  ·  [ ] { } nudge  ·  r reset  ·  d definitions  ·  Esc close")
+# layout, in points: the window is laid out from these on open and on every resize, so text never collides
+PAD, GAP = 8, 6                # window edge margin; gap between stacked items
+BUTTON_H, BOX_H = 24, 18       # buttons row; note / go-to row
+RADIO_W, RADIO_GAP = 135, 50   # "relabel as" column; room between the plot and it (the plot's right-edge tags)
+MIN_PLOT = 300                 # the six panels get at least this much height; the caption shrinks first
+PANEL_GAP = 12                 # between panels: room for the tick labels at the panels' edges
 
 
 def _parse_time(s: str) -> pd.Timestamp | None:
@@ -84,6 +94,55 @@ def _parse_time(s: str) -> pd.Timestamp | None:
 
 def _fmt_time(t: pd.Timestamp | None) -> str:
     return "" if t is None else f"{t:{FMT}}"
+
+
+def _clipped_bbox(t, renderer):
+    """The part of text `t` that is drawn, in pixels: its extent cut to its clip box (an axes' text is clipped to
+    the axes), or None if nothing of it shows."""
+    from matplotlib.transforms import Bbox
+    if not t.get_visible() or not t.get_text().strip():
+        return None
+    bb = t.get_window_extent(renderer)
+    clip = t.get_clip_box() if t.get_clip_on() else None
+    if clip is not None:
+        bb = Bbox.intersection(bb, clip)
+    return bb if bb is not None and bb.width > 0 and bb.height > 0 else None
+
+
+def overlapping_texts(fig) -> list[tuple[str, str]]:
+    """Every pair of drawn texts in `fig` whose extents overlap, and every text that runs into an axes it is not
+    part of (a panel, a box, a button, the relabel list), as (text, other) strings; [] when the layout is clean.
+    Tick labels count only inside their axis' span. Used by the tests to check the review window."""
+    from matplotlib.axis import Tick
+    from matplotlib.text import Text
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    every_tick = {id(x) for tick in fig.findobj(Tick) for x in (tick.label1, tick.label2)}
+    drawn = {id(x) for ax in fig.axes if ax.get_visible() for axis in (ax.xaxis, ax.yaxis)
+             for tick in axis._update_ticks() for x in (tick.label1, tick.label2)}  # the ticks inside the view
+    items = []
+    for t in fig.findobj(Text):
+        if id(t) in every_tick and id(t) not in drawn:
+            continue
+        bb = _clipped_bbox(t, r)
+        if bb is None:
+            continue
+        items.append((t, bb.shrunk(0.98, 0.9)))  # a hair of slack: glyph boxes touch without ink touching
+    out = []
+    for i, (a, ba) in enumerate(items):
+        for b, bb in items[i + 1:]:
+            if ba.overlaps(bb):
+                out.append((a.get_text(), b.get_text()))
+    for t, bb in items:
+        for ax in fig.axes:
+            if ax is t.axes or not ax.get_visible():
+                continue
+            if t.axes is not None and (ax in t.axes.get_shared_x_axes().get_siblings(t.axes)):
+                if not bb.overlaps(ax.bbox):  # a panel's tick labels never reach the next panel's box
+                    continue
+            if bb.overlaps(ax.bbox):
+                out.append((t.get_text(), f"axes at {tuple(round(v, 3) for v in ax.get_position().bounds)}"))
+    return out
 
 
 def _is_mention(e: pd.Series) -> bool:
@@ -126,32 +185,31 @@ class ReviewApp:
         self._marks: list = []
 
         self.fig = fig = plt.figure(figsize=(15, 10))
-        gs = fig.add_gridspec(6, 1, left=0.06, right=0.83, top=0.905, bottom=0.33, hspace=0.08,
-                              height_ratios=HEIGHTS)
-        first = fig.add_subplot(gs[0])
-        self.axes = [first] + [fig.add_subplot(gs[k], sharex=first) for k in range(1, 6)]
-        fig.legend(handles=legend_handles(), loc="upper center", ncol=5, fontsize=7, frameon=False,
-                   bbox_to_anchor=(0.445, 0.965))  # two rows centred over the plot, so it never runs off an edge
-        self.title = fig.text(0.06, 0.982, "", fontsize=12, color="#191919", va="center")
-        self.status = fig.text(0.06, 0.285, "", fontsize=9, color="#191919", va="top", family="monospace")
-        self.message = fig.text(0.06, 0.252, "", fontsize=8.5, color=ERROR, va="top", fontweight="bold")
-        self.verdict_txt = fig.text(0.865, 0.265, "", fontsize=12, fontweight="bold", va="top", ha="left")  # right column, clear of the text under the plot
-        self.logtxt = fig.text(0.06, 0.232, "", fontsize=7, color="#444444", va="top", family="monospace")
-        fig.text(0.95, 0.982, "click: L=start R=end · 1 ok 2 wrong 3 unsure 4 exclude · n/b next/prev · [ ] { } nudge · r reset · Esc close",
-                 fontsize=8, color="#666666", ha="right", va="center")
-
-        fig.text(0.865, 0.905, "relabel as", fontsize=10, color="#191919", va="bottom")
+        self.gs = fig.add_gridspec(6, 1, left=0.06, right=0.83, top=0.9, bottom=0.33, hspace=0.08,
+                                   height_ratios=HEIGHTS)
+        first = fig.add_subplot(self.gs[0])
+        self.axes = [first] + [fig.add_subplot(self.gs[k], sharex=first) for k in range(1, 6)]
+        self.legend = fig.legend(handles=legend_handles(), loc="upper center", ncol=5, fontsize=7, frameon=False)
+        # every text below is placed in points by _layout (on open and on every resize), so nothing overlaps
+        self.title = fig.text(0, 0, "", fontsize=12, color="#191919", va="top")
+        self.hint = fig.text(0, 0, HINT, fontsize=8, color="#666666", va="top")
+        mono = dict(va="top", family="monospace")
+        self.status = fig.text(0, 0, "", fontsize=9, color="#191919", **mono)
+        self.message = fig.text(0, 0, "", fontsize=8.5, color=ERROR, fontweight="bold", **mono)
+        self.logtxt = fig.text(0, 0, "", fontsize=7, color="#444444", **mono)
+        self._raw = {"status": [], "message": [], "log": []}
+        self.relabel_hdr = fig.text(0, 0, "relabel as", fontsize=10, color="#191919", va="bottom")
         self.kind_radio = RadioButtons(fig.add_axes([0.86, 0.33, 0.13, 0.57]), self.kinds, active=0)
         for t in self.kind_radio.labels:
             t.set_fontsize(8.5)
         self.kind_radio.on_clicked(self._kind_clicked)
-        fig.text(0.865, 0.315, "bold: the label's kind\nred: relabelled as", fontsize=8, color="#666666", va="top")
+        self.kind_key = fig.text(0, 0, "bold: the label's kind\nred: relabelled as", fontsize=8, color="#666666",
+                                 va="top")
+        self.verdict_txt = fig.text(0, 0, "", fontsize=12, fontweight="bold", va="top", ha="left")
 
-        def box(x, w):
-            return fig.add_axes([x, 0.075, w, 0.035])
-        self.note_box = TextBox(box(0.10, 0.62), "note ", textalignment="left")
+        self.note_box = TextBox(fig.add_axes([0.1, 0.075, 0.6, 0.035]), "note ", textalignment="left")
         self.note_box.on_submit(self._note_submitted)
-        self.goto_box = TextBox(box(0.80, 0.08), "go to ")
+        self.goto_box = TextBox(fig.add_axes([0.8, 0.075, 0.08, 0.035]), "go to ")
         self.goto_box.on_submit(self._goto_submitted)
 
         self.buttons = []
@@ -159,16 +217,20 @@ class ReviewApp:
                  ("✓ ok (1)", lambda _: self.verdict("ok")), ("✗ wrong (2)", lambda _: self.verdict("wrong")),
                  ("? unsure (3)", lambda _: self.verdict("unsure")), ("⊘ exclude (4)", lambda _: self.verdict("exclude")),
                  ("reset times (r)", lambda _: self.reset_times()),
-                 ("clear verdict (0)", lambda _: self.verdict("", advance=False))]
-        w, gap, x = 0.1, 0.0129, 0.06
+                 ("no verdict (0)", lambda _: self.verdict("", advance=False)),
+                 ("definitions (d)", lambda _: self.show_definitions())]
         for label, cb in specs:
-            b = Button(fig.add_axes([x, 0.02, w, 0.04]), label, color="#f2f2f2", hovercolor="#dddddd")
+            b = Button(fig.add_axes([0, 0.02, 0.1, 0.04]), label, color="#f2f2f2", hovercolor="#dddddd")
+            b.label.set_fontsize(8.5)
             b.on_clicked(cb)
             self.buttons.append(b)
-            x += w + gap
+        self._defs_fig = None
+        self._decor = None  # points taken by the panels' tick labels and axis labels (left, bottom), once measured
 
         fig.canvas.mpl_connect("button_press_event", self._on_click)
         fig.canvas.mpl_connect("key_press_event", self._on_key)
+        fig.canvas.mpl_connect("resize_event", lambda _: self._layout())
+        self._layout()
         self.show(self.i)
 
     # ----------------------------------------------------------------- state
@@ -202,21 +264,193 @@ class ReviewApp:
 
     def say(self, text: str) -> None:
         """Show `text` in red under the status line (cleared by the next action); also printed."""
-        self.message.set_text(textwrap.shorten(text, 160, placeholder=" ...") if text else "")
+        self._raw["message"] = [text] if text else []
+        self._place_texts()
         if text:
             print(f"{self.eid}: {text}", flush=True)
         self.fig.canvas.draw_idle()
+
+    # ----------------------------------------------------------------- layout
+
+    def _renderer(self):
+        c = self.fig.canvas
+        return c.get_renderer() if hasattr(c, "get_renderer") else self.fig._get_renderer()
+
+    def _pt(self, px: float) -> float:
+        return px * 72 / self.fig.dpi
+
+    def _layout(self) -> None:
+        """Place every part of the window in points from its current size, so text never runs into the plot or
+        into other text, whatever the window's size (called on open and on every resize). From the top: title,
+        key hint, legend, plot; from the bottom: buttons, note / go-to boxes, the text block (status, red message,
+        flag reasons and logbook lines), the time axis; on the right: the relabel list, the kind key, the verdict.
+        The text block is wrapped to the plot's width; on a short window its logbook lines are cut first."""
+        fig = self.fig
+        W, H = fig.get_size_inches() * 72
+        fx, fy = (lambda pt: pt / W), (lambda pt: pt / H)
+        left_decor, bottom_decor = self._decor or (62.0, 34.0)
+        left = PAD + left_decor
+        radio_x = W - PAD - RADIO_W
+        right = radio_x - RADIO_GAP
+
+        # top
+        self.title.set_position((fx(left), 1 - fy(PAD)))
+        hint_top = PAD + 12 * 1.25 + 3
+        self.hint.set_text(HINT)
+        chars = max(30, int((W - left - PAD) / (0.5 * 8)))
+        if len(HINT) > chars:
+            self.hint.set_text(textwrap.fill(HINT, chars))
+        self.hint.set_position((fx(left), 1 - fy(hint_top)))
+        legend_top = hint_top + (self.hint.get_text().count("\n") + 1) * 8 * 1.25 + 3
+        self.legend.set_bbox_to_anchor(((left + right) / 2 / W, 1 - fy(legend_top)), transform=fig.transFigure)
+        plot_top = legend_top + self._pt(self.legend.get_window_extent(self._renderer()).height) + GAP
+
+        # bottom
+        box_y = PAD + BUTTON_H + GAP
+        text_bottom = box_y + BOX_H + GAP
+        fixed = STATUS_LINES * 9 * 1.25 + MESSAGE_LINES * 8.5 * 1.25 + 2 * 3
+        room = H - plot_top - MIN_PLOT - bottom_decor - GAP - text_bottom - fixed
+        caption_lines = max(2, min(CAPTION_LINES, int(room // (7 * 1.25))))
+        text_top = text_bottom + fixed + caption_lines * 7 * 1.25
+        plot_bottom = text_top + GAP + bottom_decor
+        plot_h = H - plot_top - plot_bottom
+        hspace = PANEL_GAP / max((plot_h - 5 * PANEL_GAP) / 6, 1)  # gridspec's hspace is relative to a panel's height
+        self.gs.update(left=fx(left), right=fx(right), top=1 - fy(plot_top), bottom=fy(plot_bottom), hspace=hspace)
+        for ax, ss in zip(self.axes, self.gs):
+            ax.set_position(ss.get_position(fig))
+        self._text_box = (left, right, text_bottom, text_top)  # points: x0, x1, y0, y1 of the text block
+
+        # right column
+        self.relabel_hdr.set_position((fx(radio_x + 2), 1 - fy(plot_top) + fy(3)))
+        self.kind_radio.ax.set_position([fx(radio_x), fy(plot_bottom), fx(RADIO_W), fy(H - plot_top - plot_bottom)])
+        self.kind_key.set_position((fx(radio_x + 2), fy(plot_bottom - 4)))
+        self.verdict_txt.set_position((fx(radio_x + 2), fy(plot_bottom - 4 - 2 * 8 * 1.25 - GAP)))
+
+        # note / go-to row and buttons
+        goto_w = 70
+        self.goto_box.ax.set_position([fx(right - goto_w), fy(box_y), fx(goto_w), fy(BOX_H)])
+        self.note_box.ax.set_position([fx(left), fy(box_y), fx(right - goto_w - 45 - left), fy(BOX_H)])
+        n = len(self.buttons)
+        w = (W - PAD - left - (n - 1) * GAP) / n
+        for k, b in enumerate(self.buttons):
+            b.ax.set_position([fx(left + k * (w + GAP)), fy(PAD), fx(w), fy(BUTTON_H)])
+
+        self._place_texts()
+        self._declutter_top()
+        fig.canvas.draw_idle()
+
+    def _measure_decor(self) -> None:
+        """Measure the room the panels' tick labels and axis labels take (left of and under the plot) and lay the
+        window out again if it changed."""
+        r = self._renderer()
+        lft = max(ax.bbox.x0 - ax.yaxis.get_tightbbox(r).x0 for ax in self.axes)
+        bot = self.axes[-1].bbox.y0 - self.axes[-1].xaxis.get_tightbbox(r).y0
+        decor = (self._pt(lft) + 3, self._pt(bot) + 3)
+        if self._decor is None or max(abs(a - b) for a, b in zip(decor, self._decor)) > 1:
+            self._decor = decor
+            self._layout()
+
+    def _place_texts(self) -> None:
+        """Wrap the status, the red message and the caption to the plot's width and stack them in the text block,
+        each directly under the one before; the caption gets what room is left (its last lines are cut)."""
+        if not hasattr(self, "_text_box"):
+            return
+        W, H = self.fig.get_size_inches() * 72
+        x0, x1, y0, y1 = self._text_box
+        y = y1
+        for artist, key, fs, most in ((self.status, "status", 9, STATUS_LINES),
+                                      (self.message, "message", 8.5, MESSAGE_LINES),
+                                      (self.logtxt, "log", 7, None)):
+            line_h = fs * 1.25
+            chars = max(20, int((x1 - x0) / (0.6 * fs)))  # monospace: every glyph is 0.6 em wide
+            lines = []
+            for raw in self._raw[key]:
+                lines += [raw] if len(raw) <= chars else textwrap.wrap(raw, chars, subsequent_indent="    ")
+            n = most if most is not None else int((y - y0) // line_h)
+            if len(lines) > n:
+                lines = lines[:n]
+                if lines:
+                    lines[-1] = lines[-1][:chars - 4].rstrip() + " ..."
+            artist.set_text("\n".join(lines))
+            artist.set_position((x0 / W, y / H))
+            if lines:
+                y -= len(lines) * line_h + 3
+
+    def _declutter_top(self) -> None:
+        """Keep the tags in the label strip (axes[0]) apart. Each tag, in turn, stays where it was drawn if it
+        overlaps none already placed; otherwise it moves up or down within the strip, or is hidden if there is no
+        room. The proposed new start / end tags go first, then the event's own id, then the rest as drawn."""
+        ax, r = self.axes[0], self._renderer()
+        texts = [t for t in ax.texts if t.get_text().strip()]
+        for t in texts:
+            if not hasattr(t, "_home"):
+                t._home = t.get_position()
+            t.set_position(t._home)
+            t.set_visible(True)
+        first = [t for t in texts if t in self._marks]
+        own = [t for t in texts if t not in first and t.get_text().strip() == self.eid]
+        order = first + own + [t for t in texts if t not in first and t not in own]
+        box, placed = ax.bbox, []
+        inv = ax.transData.inverted()
+        for t in order:
+            if _clipped_bbox(t, r) is None:
+                continue  # outside the view
+            x, y = t._home
+            y_px = ax.transData.transform((0, y))[1]
+            h = t.get_window_extent(r).height + 1
+            for k in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5):
+                t.set_position((x, inv.transform((0, y_px + k * h))[1]))
+                bb = t.get_window_extent(r)
+                if bb.y0 >= box.y0 - 0.5 and bb.y1 <= box.y1 + 0.5:
+                    cb = _clipped_bbox(t, r)
+                    if cb is not None and not any(cb.overlaps(o) for o in placed):
+                        placed.append(cb)
+                        break
+            else:
+                t.set_position((x, y))
+                t.set_visible(False)
+
+    def show_definitions(self):
+        """Open (or bring back) a window with the event-id letters and every label kind's definition."""
+        import warnings
+
+        import matplotlib.pyplot as plt
+
+        from .plots import kind_glossary
+        if self._defs_fig is not None and plt.fignum_exists(self._defs_fig.number):
+            fig = self._defs_fig
+        else:
+            text = kind_glossary(width=100)
+            lines, fs, margin = text.count("\n") + 1, 9, 18
+            fig = plt.figure("Label definitions", figsize=((100 * 0.6 * fs + 2 * margin) / 72,
+                                                           (lines * fs * 1.25 + 2 * margin) / 72))
+            t = fig.text(0, 1, text, fontsize=fs, family="monospace", va="top", color="#191919")
+
+            def fit(_=None):  # keep the text inside the window when it is resized (or opened smaller than asked)
+                W, H = fig.get_size_inches() * 72
+                size = min(9, (W - 2 * margin) / (100 * 0.6), (H - 2 * margin) / (lines * 1.25))
+                t.set_fontsize(max(size, 4))
+                t.set_position((margin / W, 1 - margin / H))
+                fig.canvas.draw_idle()
+            fig.canvas.mpl_connect("resize_event", fit)
+            fit()
+            self._defs_fig = fig
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # a headless backend cannot show a window
+            fig.show()
+        return fig
 
     # ----------------------------------------------------------------- actions
 
     def show(self, i: int) -> None:
         import matplotlib.dates as mdates
+        from matplotlib.ticker import MaxNLocator
 
-        from .plots import TZ, _caption, draw_axes
+        from .plots import TZ, _caption, draw_axes, id_meaning
 
         self.i = max(0, min(i, len(self.queue) - 1))
         e, r = self.event, self.row()
-        self.message.set_text("")
+        self._raw["message"] = []
         bad = []
         for col in ("new_start", "new_end"):
             try:
@@ -231,11 +465,13 @@ class ReviewApp:
             ax.cla()
         self._marks = []
         draw_axes(self.axes, self.lab, self.t0, self.t1, focus=(e.start, e.end, e.id))
+        self.axes[0].callbacks.connect("xlim_changed", lambda _: self._declutter_top())  # zoom / pan
         for t in self.axes[3].texts:  # the threshold tag at the plot's right edge would run into the relabel list
             if t.get_text().startswith(" Heat-Ex Top wet"):
-                t.set_text(" HX-Top\n wet")
-        for ax in self.axes:  # the panels are short in this window: smaller axis labels keep them apart
-            ax.yaxis.label.set_size(8)
+                t.set_text(" HX-Top wet")
+        for ax in self.axes[1:]:  # the panels are short in this window: level axis labels and at most ~4 ticks
+            ax.yaxis.label.set(size=8, rotation=0, ha="right", va="center")
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=3, min_n_ticks=2))
 
         def coord(x, y):
             return f"{mdates.num2date(x, tz=TZ):%Y-%m-%d %H:%M} CT   y={y:.4g}"
@@ -244,12 +480,15 @@ class ReviewApp:
             if ax is not self.axes[-1]:
                 ax.tick_params(labelbottom=False)
         flag = "   ⚑ needs confirmation" if e.needs_confirmation else ""
-        self.title.set_text(f"[{self.i + 1}/{len(self.queue)}]  {e.id}  {e.load}  {e.kind}{flag}")
+        self.title.set_text(f"[{self.i + 1}/{len(self.queue)}]  {e.id} = {id_meaning(e.id)}   ·   {e.load}   ·   "
+                            f"{e.kind}{flag}")
         # text under the plot is kept narrower than the plot (and short enough to clear the note box):
         # why the event is flagged (the RAG question and answer) first, then the logbook lines
-        why = flag_lines(flag_reasons(self.lab, e.id, self.rag_answers), width=135) if e.needs_confirmation else []
-        cap = _caption(self.lab, self.t0, self.t1, {e.id}, width=135, limit=5)
-        self.logtxt.set_text("\n".join((why + cap)[:CAPTION_LINES]))
+        x0, x1 = self._text_box[:2]
+        width = max(40, int((x1 - x0) / (0.6 * 7)))  # the caption's font is 7 pt monospace
+        why = flag_lines(flag_reasons(self.lab, e.id, self.rag_answers), width=width) if e.needs_confirmation else []
+        cap = _caption(self.lab, self.t0, self.t1, {e.id}, width=width, limit=5)
+        self._raw["log"] = (why + cap)[:CAPTION_LINES]
         self.new_kind = r.get("new_kind", "")
         if self.new_kind and self.new_kind not in self.kinds:
             bad.append(f"new_kind in review.csv: {self.new_kind!r} is not a kind (ignored)")
@@ -258,6 +497,7 @@ class ReviewApp:
         self.note_box.set_val(r.get("note", ""))
         self.kind_radio.set_active(self.kinds.index(self.new_kind or e.kind))
         self._loading = False
+        self._measure_decor()
         self._refresh()
         if bad:
             self.say("; ".join(bad))
@@ -280,7 +520,9 @@ class ReviewApp:
             m.remove()
         e, r = self.event, self.row()
         self._marks = draw_proposed(self.axes, self.new_start, self.new_end, (e.start, e.end))
-        self.status.set_text("\n".join(self._status_lines(e)))
+        self._raw["status"] = self._status_lines(e)
+        self._place_texts()
+        self._declutter_top()
         for k, t in zip(self.kinds, self.kind_radio.labels):
             t.set_fontweight("bold" if k == e.kind else "normal")  # red alone marks the relabel: bold would not fit
             t.set_color(PROPOSED if k == self.new_kind else "#191919")
@@ -455,6 +697,8 @@ class ReviewApp:
             self.nudge("end", -1 if k == "{" else 1)
         elif k == "r":
             self.reset_times()
+        elif k == "d":
+            self.show_definitions()
 
 
 def _done(ev: pd.DataFrame, review: pd.DataFrame) -> pd.Series:
@@ -525,12 +769,11 @@ def main(argv: list[str] | None = None) -> int:
         done_ids = set(ev.id[done])
         start = next((k for k, i in enumerate(queue) if i not in done_ids), 0)
 
-    from .plots import kind_glossary
-    print(kind_glossary(), "", sep="\n", flush=True)
     print(f"{len(queue)} events to review; saving to {pdir / 'review.csv'}", flush=True)
     with review_keymaps():  # q, l, k off while the window is open; the global keymaps come back afterwards
         app = ReviewApp(lab, ev, pdir, queue, pad_min=args.pad, start_at=start,
                         rag_answers=load_rag_answers(out))  # keep: mpl holds callbacks weakly
+        app.show_definitions()  # pops up next to the review window; d or the button brings it back
         plt.show()
         del app
 
