@@ -280,7 +280,7 @@ def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec,
     L.append("## Limits\n")
     L.append(_md(pd.DataFrame({"statistic": ["T2", "SPE"], "empirical (LOLO)": [lim.t2, lim.spe],
                                "textbook": [lim.t2_textbook, lim.spe_textbook]}), {"empirical (LOLO)": ".4g", "textbook": ".4g"}))
-    L.append(f"The alarm uses the empirical limits. They are the {100 * dp["q"]:g} % quantile of each load scored by a model fitted on the "
+    L.append(f"The alarm uses the empirical limits. They are the {100 * dp['q']:g} % quantile of each load scored by a model fitted on the "
              "other load, so they include load-to-load shift; the textbook limits assume the fit rows are all there is and "
              "are far too tight for a new load.\n")
 
