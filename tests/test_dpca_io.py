@@ -74,7 +74,8 @@ def test_fit_cli_end_to_end(tmp_path, capsys):
     _dataset(tmp_path)
     out = tmp_path / "out"
     assert main(["fit", "--dataset", str(tmp_path / "dataset"), "--labels", str(tmp_path / "labels"),
-                 "--selection", str(tmp_path / "sel.csv"), "--out", str(out), "--l-max", "2"]) == 0
+                 "--selection", str(tmp_path / "sel.csv"), "--out", str(out), "--l-max", "2",
+                 "--k-max", "2", "--rmse-z-max", "0.5", "--crossing-max-min", "3"]) == 0
     assert "twin k=" in capsys.readouterr().out
     for f in ("lag_selection.csv", "validation_spe.csv", "twin_k_sweep.csv",
               "detector/model.npz", "detector/manifest.json",
@@ -87,3 +88,6 @@ def test_fit_cli_end_to_end(tmp_path, capsys):
     assert meta["fit_loads"] == ["L06", "L07"] and meta["n_fit_rows"] > 0
     assert isinstance(meta_t["criterion_met"], bool) and meta_t["fit"] == "twin_basis"
     json.loads((out / "detector" / "manifest.json").read_text())
+    p = meta_t["parameters"]
+    assert (p["k_max"], p["rmse_z_max"], p["crossing_max_min"]) == (2, 0.5, 3.0)
+    assert len(pd.read_csv(out / "twin_k_sweep.csv")) <= 2

@@ -60,10 +60,12 @@ def fit(args: argparse.Namespace, argv: list[str]) -> int:
 
     tcols = channels(Path(args.selection), "twin_basis")
     tmask = fit_mask(df, "twin_basis", over)
-    tk, met, sweep = choose_twin_k(df, tcols, L, seg, tmask)
+    tk, met, sweep = choose_twin_k(df, tcols, L, seg, tmask, k_max=args.k_max, rmse_z_max=args.rmse_z_max,
+                                  crossing_max_min=args.crossing_max_min)
     sweep.to_csv(out / "twin_k_sweep.csv", index=False)
     twin = fit_model(df, tcols, L, tk, seg, tmask)
-    tparams = {**params, "k_max": 40, "rmse_z_max": 0.1, "crossing_max_min": 1.0}
+    tparams = {**params, "k_max": args.k_max, "rmse_z_max": args.rmse_z_max,
+               "crossing_max_min": args.crossing_max_min}
     io.save(twin, None, out / "twin_basis",
             {**_meta("twin_basis", argv, args, df, tcols, L, tmask, seg, tparams), "criterion_met": bool(met)})
 
@@ -85,6 +87,10 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--l-max", type=int, default=10, help="largest lag searched (default 10)")
     f.add_argument("--eps", type=float, default=0.01, help="lag-selection eigenvalue cut (default 0.01)")
     f.add_argument("--q", type=float, default=0.99, help="limit quantile (default 0.99)")
+    f.add_argument("--k-max", type=int, default=40, help="largest twin k swept (default 40)")
+    f.add_argument("--rmse-z-max", type=float, default=0.1, help="twin criterion: key-channel RMSE in z units (default 0.1)")
+    f.add_argument("--crossing-max-min", type=float, default=1.0,
+                   help="twin criterion: median crossing error in minutes (default 1)")
     f.set_defaults(run=fit)
     args = ap.parse_args(argv)
     return args.run(args, argv)
