@@ -457,10 +457,38 @@ def test_heatex_run_does_not_join_across_a_missing_minute():
     assert v["verdict"] == "unknown" and v["n"] == 0
 
 
-def test_heatex_valve_left_open_wet_beats_a_close_at_the_crossing():
-    c, open_, hex_ = hex_inputs(3, close_after_s=20.0, open_min=15)       # closes at the crossing, but the valve stays open 15 min
+def test_heatex_three_closes_and_one_run_is_unknown():
+    c, open_, hex_ = hex_inputs(3, close_after_s=20.0, open_min=1)
+    open_.iloc[10:13] = True                                             # in the first fill the valve stayed open 3 wet minutes
     v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "disabled" and "operators" in v["evidence"] and v["member_ids"] == []
+    assert v["verdict"] == "unknown" and "contradictory" in v["evidence"]
+    assert "C000" in v["evidence"] and "2024-06-15 12:10 (3 min" in v["evidence"] and v["member_ids"] == []
+
+
+def test_heatex_three_runs_and_one_close_is_unknown():
+    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=15)
+    one = make_closes([20.0])
+    one["t"] = hex_.index[10] + pd.Timedelta(seconds=20)
+    v = il.heatex_verdict(one, open_, hex_)
+    assert v["verdict"] == "unknown" and "contradictory" in v["evidence"] and "C000" in v["evidence"]
+    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "disabled"
+
+
+def test_heatex_closes_of_one_fill_count_once():
+    c, open_, hex_ = hex_inputs(3)
+    c["fill_start"] = c.t.iloc[0].floor("D")                               # all three closes end the same fill
+    v = il.heatex_verdict(c, open_, hex_)
+    assert v["verdict"] == "unknown" and v["n"] == 1
+    c["fill_start"] = [c.t.iloc[0], c.t.iloc[0], c.t.iloc[2]]                # two fills
+    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
+    c["fill_start"] = c.t
+    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "enabled"
+
+
+def test_close_ends_of_one_fill_share_a_fill_start():
+    raw = raw_valves(rv=(10.0, 620.0), bv=(10.0, 800.0), total=900.0)
+    c = il.closes(raw, hex_series(raw), NO_MENTIONS, NO_ENTRIES)
+    assert list(c.valves) == ["RV", "BV"] and c.fill_start.nunique() == 1
 
 
 def test_heatex_logged_close_is_not_a_trip():

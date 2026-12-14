@@ -43,7 +43,7 @@ INFORMATIVE_S = 120.0        # a command this long after the opening ramp lets t
 NAMED = ("N022", "N081")     # the two ~10 min closes of the issue, named by the case ids of rag_answers.json
 
 CLOSE_COLUMNS = ["close_id", "t", "valves", "both_within_30s", "open_s", "since_cmd_s", "position_after",
-                 "heat_ex_top_max_2min", "logbook_ids", "operator_logged"]
+                 "heat_ex_top_max_2min", "logbook_ids", "operator_logged", "fill_start"]
 OPENING_COLUMNS = ["t", "valve", "peak_turns", "open_s", "quiet_s", "closed"]
 TAG = {"Run Valve": "RV", "Bypass Valve": "BV"}
 
@@ -121,12 +121,28 @@ def _logbook_ids(t: pd.Timestamp, mentions: pd.DataFrame, entries: pd.DataFrame)
     return list(dict.fromkeys(ids))
 
 
+def _fill_starts(raw: pd.DataFrame) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """(start, end) of each period in which RV or BV was open: openings of the two valves that overlap, or
+    start within `PAIR_S` of the other ending, are one fill."""
+    spans = sorted((r["t"], r["t"] + pd.Timedelta(seconds=r["open_s"])) for col in TAG for r in _scan(raw, col)[1])
+    merged: list[list[pd.Timestamp]] = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1] + pd.Timedelta(seconds=PAIR_S):
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
+
 def closes(raw: pd.DataFrame, heat_ex_top: pd.Series, mentions: pd.DataFrame, entries: pd.DataFrame) -> pd.DataFrame:
     """One row per close of RV and/or BV (the two are one row when their closing ramps start within 30 s).
 
     t = start of the closing ramp; open_s = from the first sample above `CLOSED_TURNS` to t; since_cmd_s =
     from the last commanded change before the ramp to t; position_after = median command in the 30 s after
-    the close; heat_ex_top_max_2min = max of the 1-minute Heat-Ex Top from 2 min before t to t."""
+    the close; heat_ex_top_max_2min = max of the 1-minute Heat-Ex Top from 2 min before t to t;
+    fill_start = when the open period (RV and/or BV, overlapping openings joined) containing the close began,
+    so two closes at the end of one fill share it."""
+    fills = _fill_starts(raw)
     rows = sorted((r for col in TAG for r in _scan(raw, col)[0]), key=lambda r: r["t"])
     merged: list[dict] = []
     for r in rows:
@@ -140,10 +156,11 @@ def closes(raw: pd.DataFrame, heat_ex_top: pd.Series, mentions: pd.DataFrame, en
         t = r["t"]
         hex_win = heat_ex_top[(heat_ex_top.index >= t.floor("min") - HEX_WINDOW) & (heat_ex_top.index <= t)]
         ids = _logbook_ids(t, mentions, entries)
+        fill = next((a for a, b in fills if a <= t <= b + pd.Timedelta(seconds=PAIR_S)), t)
         out.append(dict(t=t, valves=r["valves"], both_within_30s=r["both_within_30s"], open_s=r["open_s"],
                         since_cmd_s=r["since_cmd_s"], position_after=r["position_after"],
                         heat_ex_top_max_2min=float(hex_win.max()) if len(hex_win) else float("nan"),
-                        logbook_ids="; ".join(ids), operator_logged=bool(ids)))
+                        logbook_ids="; ".join(ids), operator_logged=bool(ids), fill_start=fill))
     df = pd.DataFrame(out, columns=CLOSE_COLUMNS[1:])
     df.insert(0, "close_id", [f"C{i + 1:03d}" for i in range(len(df))])
     return df
@@ -210,44 +227,52 @@ def timer_verdict(closes: pd.DataFrame, openings: pd.DataFrame) -> dict:
                          f"{len(long_open)} fill openings past {limit:.1f} min (need {MIN_EVENTS})")
 
 
-def heatex_verdict(closes: pd.DataFrame, open_mask: pd.Series, heat_ex_top: pd.Series) -> dict:
-    """enabled / disabled / unknown for the Heat-Ex Top interlock. Each verdict needs `MIN_EVENTS` cases.
+def heatex_verdict(closes: pd.DataFrame, open_mask: pd.Series, heat_ex_top: pd.Series,
+                   positions: pd.DataFrame | None = None) -> dict:
+    """enabled / disabled / unknown for the Heat-Ex Top interlock. Contradictory evidence is unknown.
 
-    enabled: at least 3 closes with no logged operator action, each within `HEX_TRIP_S` after the stamp of the
-    minute whose mean first reached `HEX_WET_OHM` (the data are 1-minute means: the crossing is somewhere in
-    that minute, so 60 s from it is up to 120 s from the stamp).
-    disabled: at least 3 runs of `HEX_OPEN_MIN` consecutive minutes (by timestamp: a missing minute ends a
+    Supporting closes: unlogged closes within `HEX_TRIP_S` after the stamp of the minute whose mean first
+    reached `HEX_WET_OHM` (1-minute means: the crossing is somewhere in that minute, so 60 s from it is up
+    to 120 s from the stamp). Closes of the same fill (`fill_start`; the close id if the column is absent)
+    count once.
+    Wet-and-open runs: at least `HEX_OPEN_MIN` consecutive minutes (by timestamp: a missing minute ends a
     run) at or above 1400 ohm with a valve open (`open_mask`). Three samples, not two: a close up to 120 s
-    after the crossing stamp may leave two wet-and-open minutes, but the third minute starts at 120 s, after
-    the close window, so a valve open on average through it was not closed by an interlock.
-    A valve left open while wet contradicts closes at the same threshold being the interlock, so disabled
-    wins over enabled. With 1-2 cases of either kind the verdict is unknown and the evidence names them.
-    `n` counts the closes (enabled) or the runs (otherwise)."""
+    after the crossing stamp may leave two wet-and-open minutes, but the third starts at 120 s, after the
+    close window, so a valve open on average through it was not closed by an interlock.
+    enabled: >= 3 supporting closes from distinct fills and no run. disabled: >= 3 runs and no supporting
+    close. Anything else (both kinds present, or too few) is unknown. The evidence lists both sides: the
+    closes by id, the runs by start, length and (with `positions`, columns rv/bv) the valve positions.
+    `n` counts the distinct fills of supporting closes (enabled) or the runs (otherwise)."""
     wet = heat_ex_top >= HEX_WET_OHM
     one_minute = heat_ex_top.index.to_series().diff() == pd.Timedelta(minutes=1)      # previous sample is the previous minute
     crossing = wet & ~wet.shift(1, fill_value=True) & one_minute
-    hits = []
+    hit_rows = []
     for r in closes[~closes.operator_logged.astype(bool)].itertuples():
         near = crossing.index[crossing & (crossing.index <= r.t) & (crossing.index >= r.t - pd.Timedelta(seconds=HEX_TRIP_S))]
         if len(near):
-            hits.append(r.close_id)
+            hit_rows.append((r.close_id, getattr(r, "fill_start", r.close_id)))
+    hits = [c for c, _ in hit_rows]
+    fills = len({f for _, f in hit_rows})
     both = wet & open_mask.reindex(heat_ex_top.index, fill_value=False).astype(bool)
     block = (~both | ~one_minute).cumsum()                                              # a new block at every gap or non-wet-open sample
     lengths = both[both].groupby(block[both]).size()
-    starts = both[both].index.to_series().groupby(block[both]).min()
-    wet_open = [(starts[k], int(n)) for k, n in lengths.items() if n >= HEX_OPEN_MIN]
-    runs = "; ".join(f"{t:%Y-%m-%d %H:%M} ({n} min)" for t, n in wet_open)
-    if len(wet_open) >= MIN_EVENTS:
-        also = f"; {len(hits)} unlogged closes right after 1400 ohm are then operators stopping at the target" if hits else ""
-        return dict(verdict="disabled", n=len(wet_open), member_ids=[],
-                    evidence=f"{len(wet_open)} runs with Heat-Ex Top >= 1400 ohm and a valve open for >= {HEX_OPEN_MIN} consecutive minutes: "
-                             f"{runs}{also}")
-    if len(hits) >= MIN_EVENTS:
-        return dict(verdict="enabled", n=len(hits), member_ids=hits,
-                    evidence=f"{len(hits)} unlogged closes within 60 s of Heat-Ex Top reaching 1400 ohm: {', '.join(hits)}")
-    return dict(verdict="unknown", n=max(len(hits), len(wet_open)), member_ids=[],
-                evidence=f"fewer than {MIN_EVENTS} cases of either kind: {len(hits)} unlogged closes at 1400 ohm ({', '.join(hits) or 'none'}), "
-                         f"{len(wet_open)} wet-and-open runs ({runs or 'none'})")
+    starts = both[both].index.to_series().groupby(block[both]).agg(["min", "max"])
+    wet_open = [(starts.loc[k, "min"], starts.loc[k, "max"], int(n)) for k, n in lengths.items() if n >= HEX_OPEN_MIN]
+
+    def where(a, z):
+        if positions is None:
+            return ""
+        w = positions.loc[a:z]
+        return f", RV max {w.rv.max():.1f}, BV max {w.bv.max():.1f} turns"
+    runs = "; ".join(f"{a:%Y-%m-%d %H:%M} ({n} min{where(a, z)})" for a, z, n in wet_open)
+    sides = (f"{len(hits)} unlogged closes right after 1400 ohm from {fills} fills ({', '.join(hits) or 'none'}); "
+             f"{len(wet_open)} wet-and-open runs of >= {HEX_OPEN_MIN} min ({runs or 'none'})")
+    if fills >= MIN_EVENTS and not wet_open:
+        return dict(verdict="enabled", n=fills, member_ids=hits, evidence=sides)
+    if len(wet_open) >= MIN_EVENTS and not hits:
+        return dict(verdict="disabled", n=len(wet_open), member_ids=[], evidence=sides)
+    why = "contradictory evidence" if hits and wet_open else f"fewer than {MIN_EVENTS} cases"
+    return dict(verdict="unknown", n=max(fills, len(wet_open)), member_ids=[], evidence=f"{why}: {sides}")
 
 
 def interlock_constants(timer: dict, heatex: dict, closes: pd.DataFrame) -> list[Constant]:
@@ -357,7 +382,8 @@ def interlock_section(ctx: Context) -> Section:
     table = closes(raw, hex_top, mentions, _entries(ctx))
     table.to_csv(ctx.out / "closes.csv", index=False)
     opens = openings(raw)
-    timer, heatex = timer_verdict(table, opens), heatex_verdict(table, open_mask, hex_top)
+    timer, heatex = timer_verdict(table, opens), heatex_verdict(table, open_mask, hex_top,
+                                                   train[["act__rv_cmd_turns", "act__bv_cmd_turns"]].set_axis(["rv", "bv"], axis=1))
     consts = interlock_constants(timer, heatex, table)
     plot_closes_elapsed(table, ctx.out / "plots" / "closes_elapsed.png")
 
