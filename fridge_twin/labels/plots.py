@@ -5,7 +5,7 @@ Writes into `<out>/plots/`:
 - `events/<id>.png`: one close-up per fill, boil-off interval, non-fill opening (not the production
   feed) and unmatched logbook mention, with the logbook lines near it printed under the plot.
 - `index.md`: the events in tables, linked to their plots; cases that need confirmation are flagged.
-- `review.csv`: one row per event with blank `verdict`, `note`, `new_start`, `new_end` and `new_kind` columns
+- `review.csv` (see the review.csv section below): one row per event with blank `verdict`, `note`, `new_start`, `new_end` and `new_kind` columns
   for the reviewer (filled in by hand, `python -m fridge_twin.labels.review` or `labels.window --save`). Rows with
   anything typed in them are kept when the plots are regenerated.
 
@@ -340,60 +340,249 @@ def _write_index(pdir: Path, ev: pd.DataFrame, day_files, wet_ohm: float) -> Non
     (pdir / "index.md").write_text("\n".join(lines))
 
 
+# --------------------------------------------------------------------------- review.csv
+#
+# One row per event. Typed rows (anything in REVIEW_FIELDS) survive regeneration: a typed row is carried onto the
+# new event with the same start minute, in the same group (logbook mention vs labelled event) and a compatible kind
+# family (see `_compatible`), one old row to at most one new row. A typed row that matches nothing is kept as an
+# orphan: its id is left as it was and ORPHAN is appended to its kind. Orphans can share an id with a live event,
+# so consumers must leave them out: `read_review(pdir, live=True)`, `is_orphan`, `reviewed`, `get_review`.
+
+FILL_KINDS = tuple(f"{t} ({m})" for t in ("top_up", "cold_fill") for m in ("hold", "production"))
+NON_FILL_KINDS = REVIEW_KINDS + ("feed", "production_feed")  # every non-fill kind detect.py emits
+REVIEW_FIELDS = ("verdict", "note", "new_start", "new_end", "new_kind")  # what the reviewer types; kept on regeneration
+VERDICTS = ("ok", "wrong", "unsure", "exclude")  # exclude: drop this event from the labels
+ORPHAN = " (no longer labelled)"  # appended to the kind of a typed row whose event is gone
+FMT = "%Y-%m-%d %H:%M"
+
+
+def relabel_kinds(ev: pd.DataFrame | None = None) -> list[str]:
+    """The kinds an event can be relabelled as (valid `new_kind` values): fills (type and mode), boil-off and every
+    non-fill kind. Never `logbook_unmatched`. `ev` is accepted for compatibility and ignored; to show an event's own
+    kind alongside the targets, use `display_kinds`."""
+    return list(FILL_KINDS) + ["boiloff"] + list(NON_FILL_KINDS)
+
+
+def kind_definitions(p=None) -> dict[str, str]:
+    """One plain definition per label kind (the `kind` column of review.csv, without the fill's mode suffix), with the
+    detector's thresholds filled in from `detect.Params` so the text never drifts from the rules (detect.py docstring,
+    CLAUDE_DOCs/CONTEXT.md, ADR-0005, ADR-0007)."""
+    from .detect import Params
+    p = p or Params()
+    arrived = (f"liquid arrived (nose up >= {p.arrival_nose_rise:g}%, or Heat-Ex Bottom up >= "
+               f"{p.arrival_hxbot_rise:g} ohm and reading wet)")
+    return {
+        "top_up": (f"FILL from a partly full nose (> {p.dry_nose_pct:g}% at the start): the run or bypass valve opened "
+                   f"and {arrived}. Target: Heat-Ex Bottom wet. Reaching Heat-Ex Top instead is flagged as an overfill."),
+        "cold_fill": (f"FILL from a dry nose (<= {p.dry_nose_pct:g}%), i.e. an empty fridge. Target: Heat-Ex Top wet "
+                      f"(>= {p.wet_ohm:g} ohm); reaching it is by design, not an overfill."),
+        "boiloff": (f"MODE, not a fill. Boil-off cooling: valve >= {p.boiloff_valve_turns:g} turns with the separator "
+                    f"below {p.boiloff_sep_slm:g} slm for >= {p.boiloff_min_minutes} min (gaps up to "
+                    f"{p.boiloff_merge_gap_min} min bridged); magnet boil-off vapour cools a dry or nearly dry nose."),
+        "vapour_cooling": (f"MODE, not a fill (ADR-0007). From a dry nose, the valve cracked below "
+                           f"{p.feed_max_turns:g} turn for >= {p.vapour_min_minutes} min with no liquid, before it "
+                           "opens wide and the real fill starts. E.g. Jun 6 2024 09:04-20:10."),
+        "blip": f"NOT A FILL. Valve open <= {p.blip_max_minutes} min with no liquid response.",
+        "stall": (f"NOT A FILL (fail state). Valve open > {p.blip_max_minutes} min with the nose not full, but no "
+                  "liquid arrived: the nose did not rise and Heat-Ex Bottom never read wet."),
+        "no_response": (f"NOT A FILL. Valve open > {p.blip_max_minutes} min with the nose already full "
+                        f"(>= {p.full_nose_pct:g}%) and Heat-Ex Bottom never wet."),
+        "boiloff_transition": (f"NOT A FILL. A blip, stall or no-response opening within {p.boiloff_merge_gap_min} min "
+                               "of boil-off cooling: the entry to or exit from that mode."),
+        "production_kick": (f"NOT A FILL (for now). In production, nose full and valve already on the continuous "
+                            f"feed: the run valve kicked up for <= {p.kick_max_minutes} min (bypass below "
+                            f"{p.kick_max_bypass_turns:g} turns), usually right after Heat-Ex Bottom goes dry."),
+        "feed": (f"NOT A FILL. Valve held below {p.feed_max_turns:g} turn for > {p.blip_max_minutes} min with the "
+                 "nose already full: a steady feed balancing boil-off, with no fill target."),
+        "production_feed": (f"NOT A FILL. The continuous run-valve feed in production: valve open but below "
+                            f"{p.production_fill_turns:g} turns (only openings at or above that count as fills)."),
+        "logbook_unmatched": ("LOGBOOK MENTION of a fill that matches no detected fill. If a fill was missed, set its "
+                              "times and relabel it as a fill; otherwise mark it exclude."),
+    }
+
+
+def kind_glossary(width: int = 100, p=None) -> str:
+    """The label definitions as terminal text: one entry per kind, wrapped to `width`."""
+    from .detect import Params
+    p = p or Params()
+    lines = ["Label definitions", "=================",
+             textwrap.fill(f"Fill kinds carry their mode: (hold) = microwaves off, backing pump only; (production) = "
+                           f"boosters or microwaves on, where only valve openings >= {p.production_fill_turns:g} turns "
+                           "count as fills.", width), ""]
+    defs = kind_definitions(p)
+    pad = max(map(len, defs)) + 2
+    for kind, text in defs.items():
+        lines.append(textwrap.fill(text, width, initial_indent=f"{kind:<{pad}}", subsequent_indent=" " * pad))
+    return "\n".join(lines)
+
+
+def display_kinds(ev: pd.DataFrame) -> list[str]:
+    """`relabel_kinds()` plus any other kind present in `ev` (e.g. logbook_unmatched), so every event's own kind can be
+    shown and picked (picking its own kind means "no relabel", saved as a blank new_kind)."""
+    kinds = relabel_kinds()
+    return kinds + [k for k in dict.fromkeys(ev.kind) if k not in kinds]
+
+
+def _family(kind: str) -> str:
+    k = kind[:-len(ORPHAN)] if kind.endswith(ORPHAN) else kind
+    if k.startswith(("top_up", "cold_fill")):
+        return "fill"
+    if k == "boiloff":
+        return "boiloff"
+    if k.startswith("logbook_unmatched"):
+        return "mention"
+    return "non_fill"
+
+
+def _compatible(old: pd.Series, new_kind: str) -> bool:
+    """A typed row may move onto a new event if the event is in the row's kind family, or in its relabel's."""
+    fams = {_family(old.kind)} | ({_family(old.new_kind)} if old.new_kind else set())
+    return _family(new_kind) in fams
+
+
 def _review_key(df: pd.DataFrame) -> pd.Series:
-    """Rows are matched by start time (ids are renumbered when the labels change), with mentions kept
-    apart from events, so a verdict follows its event even if it becomes, say, a non-fill."""
-    group = df.kind.str.startswith("logbook_unmatched").map({True: "mention", False: "event"})
+    """Start minute + group (mention vs event). Not unique: `_write_review` resolves ties one-to-one."""
+    group = df.kind.map(_family).eq("mention").map({True: "mention", False: "event"})
     return df.start + "|" + group
 
 
-REVIEW_FIELDS = ("verdict", "note", "new_start", "new_end", "new_kind")  # what the reviewer types; kept on regeneration
-VERDICTS = ("ok", "wrong", "unsure", "exclude")  # exclude: drop this event from the labels
+def is_orphan(review: pd.DataFrame) -> pd.Series:
+    """True for rows whose event no longer exists (kept only for what was typed in them)."""
+    return review.kind.str.endswith(ORPHAN)
 
 
-def read_review(pdir: Path) -> pd.DataFrame:
-    """review.csv as strings, with every reviewer column present (older files lack the newer ones)."""
+def reviewed(review: pd.DataFrame) -> set[tuple[str, str]]:
+    """(id, start) of the live rows with a verdict. Match events on both: ids are reused after relabelling."""
+    r = review[~is_orphan(review) & (review.verdict != "")]
+    return set(zip(r.id, r.start))
+
+
+def read_review(pdir: Path, live: bool = False) -> pd.DataFrame:
+    """review.csv as strings, with every reviewer column present (older files lack the newer ones). With live=True,
+    orphaned rows are dropped."""
     r = pd.read_csv(pdir / "review.csv", dtype=str, keep_default_na=False)
     for col in REVIEW_FIELDS:
         if col not in r:
             r[col] = ""
-    return r
+    return r[~is_orphan(r)].reset_index(drop=True) if live else r
+
+
+def _hit(r: pd.DataFrame, event_id: str, start: str) -> pd.Series:
+    return (r.id == event_id) & (r.start == start) & ~is_orphan(r)
+
+
+def get_review(pdir: Path, event_id: str, start: str) -> pd.Series | None:
+    """The live row for `event_id` starting at `start` ('YYYY-MM-DD HH:MM'), or None (the rule set_review uses)."""
+    r = read_review(pdir)
+    hit = _hit(r, event_id, start)
+    return r[hit].iloc[0] if hit.sum() == 1 else None
+
+
+def _parse_time(col: str, s: str):
+    import datetime as dt
+    try:
+        if len(s) != 16:
+            raise ValueError
+        return dt.datetime.strptime(s, FMT)
+    except ValueError:
+        raise ValueError(f"{col} must be blank or 'YYYY-MM-DD HH:MM', not {s!r}") from None
+
+
+def _validate(row: pd.Series, fields: dict) -> None:
+    if fields.get("verdict", "") not in ("",) + VERDICTS:
+        raise ValueError(f"verdict must be one of {VERDICTS} or blank, not {fields['verdict']!r}")
+    kind = fields.get("new_kind", "")
+    if kind and kind not in relabel_kinds():
+        raise ValueError(f"new_kind must be blank or one of {relabel_kinds()}, not {kind!r}")
+    ns, ne = (fields.get(c, row[c]) for c in ("new_start", "new_end"))
+    for col, val in (("new_start", ns), ("new_end", ne)):
+        if val:
+            _parse_time(col, val)
+    if ns or ne:
+        a, b = _parse_time("start", ns or row.start), _parse_time("end", ne or row.end)
+        if not a < b:
+            raise ValueError(f"{row.id}: start {ns or row.start} must be before end {ne or row.end}"
+                             f" (new_start {ns or '-'}, new_end {ne or '-'})")
+
+
+def _write_csv(df: pd.DataFrame, path: Path) -> None:
+    """Write atomically: a temp file in the same folder, then os.replace, so a crash never leaves a half file."""
+    import os
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            df.to_csv(f, index=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def set_review(pdir: Path, event_id: str, start: str, **fields: str) -> pd.Series:
-    """Set reviewer fields (verdict, note, new_start, new_end, new_kind) on the row for `event_id` whose label starts at
-    `start` ('YYYY-MM-DD HH:MM'), and write review.csv. KeyError if there is no such row (e.g. a stale file)."""
+    """Set reviewer fields (verdict, note, new_start, new_end, new_kind) on the live row for `event_id` whose label
+    starts at `start` ('YYYY-MM-DD HH:MM'), and write review.csv. KeyError if there is no such row (e.g. a stale
+    file); ValueError for a bad verdict, new_kind (not in relabel_kinds()) or time ('YYYY-MM-DD HH:MM'), or if the
+    effective range (new_start or start, new_end or end) does not have start < end once either new time is set."""
     bad = set(fields) - set(REVIEW_FIELDS)
     if bad:
         raise ValueError(f"not a reviewer field: {sorted(bad)}")
-    if fields.get("verdict", "") not in ("",) + VERDICTS:
-        raise ValueError(f"verdict must be one of {VERDICTS} or blank, not {fields['verdict']!r}")
     r = read_review(pdir)
-    hit = (r.id == event_id) & (r.start == start) & ~r.kind.str.endswith("(no longer labelled)")
+    hit = _hit(r, event_id, start)
     if hit.sum() != 1:
         raise KeyError(f"no row for {event_id} starting {start} in {pdir / 'review.csv'}; regenerate the plots")
+    _validate(r[hit].iloc[0], fields)
     for col, val in fields.items():
         r.loc[hit, col] = val
-    r.to_csv(pdir / "review.csv", index=False)
+    _write_csv(r, pdir / "review.csv")
     return r[hit].iloc[0]
 
 
+def _carry(old: pd.DataFrame, new: pd.DataFrame) -> dict[int, int]:
+    """Match typed old rows to new rows one-to-one: {new position: old position}. Candidates share the key and a
+    compatible family; within a key, pairs are taken best first (same kind, same logbook_ids, same id), ties by
+    position, so the result is deterministic."""
+    okey, nkey = _review_key(old).tolist(), _review_key(new).tolist()
+    by_key: dict[str, list[int]] = {}
+    for j, k in enumerate(okey):
+        by_key.setdefault(k, []).append(j)
+    pairs = []
+    for i, k in enumerate(nkey):
+        n = new.iloc[i]
+        for j in by_key.get(k, []):
+            o = old.iloc[j]
+            if _compatible(o, n.kind):
+                score = (o.kind == n.kind, o.logbook_ids == n.logbook_ids, o.id == n.id)
+                pairs.append((tuple(not s for s in score), i, j))
+    match, used = {}, set()
+    for _, i, j in sorted(pairs):
+        if i not in match and j not in used:
+            match[i] = j
+            used.add(j)
+    return match
+
+
 def _write_review(pdir: Path, ev: pd.DataFrame) -> None:
+    """Rewrite review.csv for the events `ev`, keeping every typed row: carried onto its event (see `_carry`) or
+    kept as an orphan (ORPHAN appended to its kind, id unchanged)."""
     path = pdir / "review.csv"
-    new = pd.DataFrame(dict(id=ev.id, load=ev.load, kind=ev.kind, start=ev.start.dt.strftime("%Y-%m-%d %H:%M"),
-                            end=ev.end.dt.strftime("%Y-%m-%d %H:%M"),
+    new = pd.DataFrame(dict(id=ev.id, load=ev.load, kind=ev.kind, start=ev.start.dt.strftime(FMT),
+                            end=ev.end.dt.strftime(FMT),
                             needs_confirmation=ev.needs_confirmation, logbook_ids=ev.logbook_ids.fillna(""),
                             plot=[f"events/{i}.png" for i in ev.id], verdict="", note="", new_start="", new_end="",
-                            new_kind=""))
+                            new_kind="")).reset_index(drop=True)
     if path.exists():
         old = read_review(pdir)
         old = old[(old[list(REVIEW_FIELDS)] != "").any(axis=1)]
-        old = old.assign(kind=old.kind.str.replace(" (no longer labelled)", "", regex=False))
-        typed = old.set_index(_review_key(old))
-        key = _review_key(new)
-        for col in REVIEW_FIELDS:
-            new[col] = key.map(typed[col]).fillna("")
-        gone = typed[~typed.index.isin(key)]
-        if len(gone):  # keep verdicts on events that no longer exist, so nothing typed is lost
-            new = pd.concat([new, gone.assign(kind=gone.kind + " (no longer labelled)")])
-    new.to_csv(path, index=False)
+        old = old.assign(kind=old.kind.str.replace(ORPHAN, "", regex=False)).reset_index(drop=True)
+        match = _carry(old, new)
+        for i, j in match.items():
+            for col in REVIEW_FIELDS:
+                new.loc[i, col] = old.loc[j, col]
+        gone = old.drop(index=list(match.values()))
+        if len(gone):  # keep what was typed on events that no longer exist, so nothing is lost
+            new = pd.concat([new, gone.assign(kind=gone.kind + ORPHAN)], ignore_index=True)
+    _write_csv(new, path)
