@@ -82,10 +82,10 @@ def plot_k_sweep(sw: pd.DataFrame, k: int, met: bool, rmse_max: float, cross_max
     a.axhline(rmse_max, color=LIMIT_COLOUR, ls="--", lw=1, label=f"criterion {rmse_max:g}")
     a.set(yscale="log", ylabel="held-out RMSE (z units)", title="Twin component sweep (L06 <-> L07)")
     a.legend(frameon=False, fontsize=8)
-    for c, col in zip([c for c in sw.columns if c.startswith("median_abs_error_min_")], pal):
-        b.plot(sw["k"], sw[c], lw=1.5, color=col, label=c.removeprefix("median_abs_error_min_obs__"))
+    for c, col in zip([c for c in sw.columns if c.startswith("gating_median_min_")], pal):
+        b.plot(sw["k"], sw[c], lw=1.5, color=col, label=c.removeprefix("gating_median_min_obs__"))
     b.axhline(cross_max, color=LIMIT_COLOUR, ls="--", lw=1, label=f"criterion {cross_max:g} min")
-    b.set(xlabel="components k", ylabel="median |crossing error| (min), matched only")
+    b.set(xlabel="components k", ylabel="gating median |crossing error| (min); inf not drawn")
     b.legend(frameon=False, fontsize=8)
     for ax in (a, b):
         ax.axvline(k, color=INK, ls=":", lw=1)
@@ -295,15 +295,28 @@ def _markdown(m, lim, dman, tman, summary, ev, lag, vspe, sweep, twin, met, rec,
     best = {c.removeprefix("rmse_z_"): (float(sweep[c].min()), int(sweep.k[sweep[c].idxmin()]))
             for c in sweep.columns if c.startswith("rmse_z_")}
     last = sweep.iloc[-1]
-    L.append("Best values over the sweep (held-out L06 <-> L07):\n")
+    L.append("Best values over the sweep (held-out L06 <-> L07). The crossing criterion is on the gating median, which "
+             "counts a missed crossing as infinite error; the matched-only median ignores misses and is shown for "
+             "information only.\n")
+    fails = []
+    rm = {c: float(last["rmse_z_" + c]) for c in KEY_CHANNELS}
+    bad = [c.removeprefix("obs__") for c, v in rm.items() if v > tp["rmse_z_max"]]
+    if bad:
+        fails.append("key-channel RMSE (" + ", ".join(bad) + ")")
     L.append(f"- key-channel RMSE in z units (criterion {tp['rmse_z_max']:g}): "
              + "; ".join(f"{c.removeprefix('obs__')} best {v:.3g} at k={k} (at used k: {last['rmse_z_' + c]:.3g})"
                          for c, (v, k) in best.items()))
-    for c in [c for c in sweep.columns if c.startswith("median_abs_error_min_")]:
-        s = c.removeprefix("median_abs_error_min_")
-        L.append(f"- {s.removeprefix('obs__')} median |crossing error| best {sweep[c].min():.3g} min, "
-                 f"{int(sweep['n_missed_' + s].iloc[-1])} crossings missed at the used k "
-                 f"(criterion {tp['crossing_max_min']:g} min, misses counted as infinite)")
+    for c in [c for c in sweep.columns if c.startswith("gating_median_min_")]:
+        s = c.removeprefix("gating_median_min_")
+        g = sweep[c]
+        gl = float(last[c])
+        if gl > tp["crossing_max_min"]:
+            fails.append(f"crossings ({s.removeprefix('obs__')})")
+        L.append(f"- {s.removeprefix('obs__')}: gating median |crossing error| (misses = infinite) best "
+                 f"{g.min():.3g} min at k={int(sweep.k[g.idxmin()])}, at used k {gl:.3g} min "
+                 f"(criterion {tp['crossing_max_min']:g} min); matched-only median at used k "
+                 f"{last['median_abs_error_min_' + s]:.3g} min; {int(last['n_missed_' + s])} crossings missed at used k")
+    L.append("\nAt the used k the criterion fails on: " + ("; ".join(fails) if fails else "nothing (met)") + ".")
     L.append("\n![k sweep](twin_basis/k_sweep.png)\n")
     L.append("### Reconstruction on L08\n")
     L.append("RMSE in raw units of the clipped reconstruction against the true value, beside persistence (the value one "

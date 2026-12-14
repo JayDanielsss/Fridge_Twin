@@ -161,7 +161,7 @@ def _crossing_stats(e: pd.DataFrame) -> dict:
     return {"n_crossings": len(e), "n_missed": int(e.error_min.isna().sum()),
             "median_abs_error_min": float(ok.median()) if len(ok) else np.nan,
             # misses count as infinitely wrong, so a sensor that is mostly missed cannot pass
-            "_median_all": float(e.error_min.abs().fillna(np.inf).median()) if len(e) else 0.0}
+            "gating_median_min": float(e.error_min.abs().fillna(np.inf).median()) if len(e) else 0.0}
 
 
 def twin_metrics(m: DPCAModel, df: pd.DataFrame, segments: pd.Series) -> pd.DataFrame:
@@ -218,7 +218,8 @@ def choose_twin_k(df: pd.DataFrame, cols: list[str], L: int, segments: pd.Series
             s = _crossing_stats(pd.concat(es))
             row[f"median_abs_error_min_{c}"] = s["median_abs_error_min"]
             row[f"n_missed_{c}"] = s["n_missed"]
-            ok = ok and s["_median_all"] <= crossing_max_min
+            row[f"gating_median_min_{c}"] = s["gating_median_min"]  # misses = inf; this is what gates
+            ok = ok and s["gating_median_min"] <= crossing_max_min
         row["met"] = bool(ok)
         rows.append(row)
     table = pd.DataFrame(rows)

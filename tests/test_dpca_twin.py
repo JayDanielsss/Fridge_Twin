@@ -139,3 +139,11 @@ def test_twin_metrics_scores_clipped_reconstruction():
     expected = np.sqrt(((clipped["obs__nose_lhe_pct"] - df.loc[raw.index, "obs__nose_lhe_pct"]) ** 2).iloc[1:].mean())
     t = twin_metrics(m, df, seg)
     assert abs(t.loc["obs__nose_lhe_pct", "rmse"] - expected) < 1e-9
+
+
+def test_gating_median_is_inf_when_over_half_the_crossings_are_missed():
+    from DPCA.score import _crossing_stats
+    miss = pd.DataFrame({"error_min": [0.0, np.nan, np.nan, 1.0, np.nan]})  # 3 of 5 missed
+    s = _crossing_stats(miss)
+    assert s["gating_median_min"] == np.inf and s["median_abs_error_min"] == 0.5
+    assert _crossing_stats(miss.iloc[[0, 1, 3]])["gating_median_min"] == 1.0  # 1 of 3 missed: finite
