@@ -44,7 +44,7 @@ COLORS = {  # label category -> colour (reference categorical palette, fixed ord
 UNMATCHED = "#ec4647"
 NAMES = {"top_up": "top-up", "cold_fill": "cold fill", "non_fill": "valve opening, not a fill",
          "boiloff": "boil-off cooling", "magnet_fill": "magnet fill (QT dewar)"}
-REVIEW_KINDS = ("blip", "stall", "no_response", "boiloff_transition", "production_kick")
+REVIEW_KINDS = ("blip", "stall", "no_response", "boiloff_transition", "production_kick", "vapour_cooling")
 PAD = pd.Timedelta(minutes=90)
 
 
