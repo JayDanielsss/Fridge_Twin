@@ -87,6 +87,12 @@ def candidates(df: pd.DataFrame) -> list[str]:
     return obs + [c for c in ACT_CANDIDATES if c in df.columns] + der
 
 
+def log_channels(raw: pd.DataFrame) -> list[str]:
+    """Channels that are log10-transformed: a log unit, positive, and spanning more than a decade."""
+    lo, hi = raw.min(), raw.max()
+    return [c for c in raw.columns if c.endswith(LOG_UNITS) and lo[c] > 0 and hi[c] / lo[c] > 10]
+
+
 def build_fit_data(df: pd.DataFrame) -> FitData:
     missing = [c for c in MUST_KEEP if c not in df.columns]
     if missing:
@@ -101,9 +107,7 @@ def build_fit_data(df: pd.DataFrame) -> FitData:
     spread = raw.max() - raw.min()
     constant = [c for c in raw.columns if spread[c] <= 1e-9 * max(raw[c].abs().max(), 1.0)]
     raw = raw.drop(columns=constant)
-    lo, hi = raw.min(), raw.max()
-    logged = [c for c in raw.columns
-              if c.endswith(LOG_UNITS) and lo[c] > 0 and hi[c] / lo[c] > 10]
+    logged = log_channels(raw)
     t = raw.copy()
     t[logged] = np.log10(t[logged])
     X = (t - t.mean()) / t.std(ddof=0)
