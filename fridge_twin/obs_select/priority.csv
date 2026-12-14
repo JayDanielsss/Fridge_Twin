@@ -7,7 +7,7 @@ obs__baffle_top_ohm,6,
 obs__ann_plate_bar_ohm,7,
 obs__separator_return_torr,8,
 obs__main_return_1_psi,9,
-obs__main_return_2_psi,10,
+obs__main_return_2_psi,10,pinned at its -0.192 psi limit in phase-1 minutes; reads only below it (pump-off events); ADR-0003 amendment 2026-12-13
 obs__return_manifold_psi,11,
 obs__roots_top_torr,12,
 obs__roots_middle_torr,13,

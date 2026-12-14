@@ -336,10 +336,11 @@ def test_report_lists_low_information_channels(tmp_path):
     df = _frame()
     stuck = np.full(len(df), -0.192)
     stuck[::10] = -0.5 + RNG.normal(0, 0.01, len(stuck[::10]))
-    df["obs__main_return_2_psi"] = stuck
+    # a stuck gauge the priority list does not exclude (Main Return #2 itself is excluded since 2026-12-13)
+    df["obs__return_manifold_psi"] = stuck
     report = (_cli(tmp_path, df) / "report.md").read_text()
     sec = report.split("## Low-information channels", 1)[1].split("\n## ", 1)[0]
-    assert "obs__main_return_2_psi" in sec
+    assert "obs__return_manifold_psi" in sec
 
 
 def test_adr_states_fridge100_saturation(tmp_path):
@@ -387,3 +388,11 @@ def test_cli_writes_correlation_plots(tmp_path):
     out = _cli(tmp_path)
     assert (out / "correlation.png").exists() and (out / "pc_correlation.png").exists()
     assert "correlation.png" in (out / "report.md").read_text()
+
+
+def test_main_return_2_is_excluded_in_the_shipped_priority_list():
+    """Main Return #2 is pinned at its -0.192 psi limit in phase-1 minutes (ADR-0003 amendment, 2026-12-13)."""
+    from fridge_twin.obs_select.select import load_priority
+    pr = load_priority().set_index("channel")
+    assert isinstance(pr.loc["obs__main_return_2_psi", "exclude_reason"], str)
+    assert pr.loc["obs__main_return_2_psi", "exclude_reason"].strip()
