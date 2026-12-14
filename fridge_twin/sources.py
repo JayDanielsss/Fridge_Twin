@@ -7,6 +7,7 @@ the sibling's tables use), as tz-aware timestamps.
   (long format: channel, t [UTC], mean, min, max, n).
 - `target_loads`, `pump_states`, `separator_setpoints`, `magnet_fills`: tables made by the sibling's
   timeline and studies.
+- `raw_cryo`: the ~1.6 s raw `record.tsv` files of `Data/cryo_control/<subsystem>/<day>/`.
 - `logbook_entries`: both logbooks, exported through the sibling's own venv and loader.
 """
 
@@ -100,6 +101,41 @@ def minute_frame(root: Path, start, end, channels: dict[str, str] = FILL_CHANNEL
             wide[col] = float("nan")
     wide.index.name = "t"
     return wide[list(dict.fromkeys(channels.values()))]
+
+
+LABVIEW_EPOCH_OFFSET = 2_082_844_800        # seconds from 1904-01-01 (LabVIEW) to 1970-01-01 (Unix), both UTC
+
+
+def _raw_names(root: Path, subsystem: str) -> list[str]:
+    """Parameter names of `<subsystem>/record.tsv`, from `cryo_cont_parameter_list.tsv`."""
+    for line in (root / "Data" / "cryo_control" / "cryo_cont_parameter_list.tsv").read_text().splitlines():
+        f = line.split("\t")
+        if f[0] == subsystem and f[1] == "record.tsv":
+            return f[3:3 + int(f[2])]
+    raise KeyError(f"{subsystem}/record.tsv is not in cryo_cont_parameter_list.tsv")
+
+
+def raw_cryo(root: Path, subsystem: str, start, end, columns: list[str] | None = None) -> pd.DataFrame:
+    """Raw ~1.6 s samples of `Data/cryo_control/<subsystem>/<day>/record.tsv`.
+
+    Opens only the day folders (named by Central date) that touch [start, end]; whole days are returned,
+    not trimmed to the window. Columns are named from the parameter list (all, or `columns`). The index is
+    tz-aware Central, sorted, duplicate times dropped: column 0 of the file is LabVIEW seconds (1904 epoch, UTC).
+    Days with no file are skipped; if none exists, FileNotFoundError."""
+    start, end = central(start), central(end)
+    names = _raw_names(root, subsystem)
+    frames = []
+    for day in pd.date_range(start.tz_localize(None).normalize(), end.tz_localize(None).normalize(), freq="D"):
+        path = root / "Data" / "cryo_control" / subsystem / day.strftime("%Y-%m-%d") / "record.tsv"
+        if path.exists():
+            frames.append(pd.read_csv(path, sep="\t", header=None, names=["t", *names]))
+    if not frames:
+        raise FileNotFoundError(f"No raw {subsystem} days between {start} and {end}")
+    df = pd.concat(frames, ignore_index=True)
+    unix = df.pop("t") - LABVIEW_EPOCH_OFFSET
+    df.index = pd.DatetimeIndex(pd.to_datetime(unix, unit="s", utc=True)).tz_convert(CENTRAL).rename("t")
+    df = df[~df.index.duplicated()].sort_index()
+    return df if columns is None else df[columns]
 
 
 def _central_col(s: pd.Series) -> pd.Series:
