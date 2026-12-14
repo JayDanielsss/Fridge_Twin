@@ -321,6 +321,7 @@ def pid_section(ctx: Context) -> Section:
     shown = steps.assign(t=pd.to_datetime(steps.t, utc=True).dt.tz_convert(CENTRAL).dt.strftime("%Y-%m-%d %H:%M")).round(1)
     sawn = saw.dropna(subset=["amplitude_turns"])
     large = large_segments(saw)
+    flagged = pd.concat([inst, large]).drop_duplicates("segment_id")      # the top-5 % flag and every large segment
     med_amp = float(sawn.amplitude_turns.median()) if len(sawn) else float("nan")
     body = "\n".join([
         f"Train data only (L06 + L07). The environment's PID is an ideal tracker: pressure moves to the set point with the "
@@ -355,7 +356,7 @@ def pid_section(ctx: Context) -> Section:
         f"(a calm load still has its top {INSTAB_PCT} %), so read the amplitudes, not the count. The confirm list therefore also "
         f"names every segment above {LARGE_FACTOR} x the median amplitude.", "",
         "The logs describe the PID going unstable as the nose level dropped and being re-tuned repeatedly; the table "
-        f"gives the nose level of each episode. {nose_clause(inst)} A fitted PI controller with deadband and rate limit is a follow-up.", "",
+        f"gives the nose level of each episode. {nose_clause(flagged)} A fitted PI controller with deadband and rate limit is a follow-up.", "",
         "### Constants", "", md_table(pd.DataFrame([vars(c) for c in const])[["name", "value", "unit", "n_events", "spread", "status"]].round(3))])
     confirm = [confirm_line(len(sawn), inst, large, med_amp)]
     return Section("PID: ideal tracker and its gap", body, const, confirm)

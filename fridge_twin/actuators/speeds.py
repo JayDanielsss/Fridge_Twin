@@ -282,8 +282,8 @@ def valve_speed_section(ctx: Context) -> Section:
              f"{clock['median_abs_diff']:.4f} turns (limit {clock['tol']}): OK")
     mine = pd.DataFrame([vars(c) for c in consts if c.name.startswith(("rv_", "bv_", "valve_"))]).drop(columns=["unit"])
     body = "\n".join([
-        f"Raw files: {len(valve)} fridge_valve and {len(gvb_raw)} GVBypass samples (about 1.6 s) from the "
-        "L06 + L07 days. A move is a command change of at least 0.2 turns; speed = 0.8 * |d pot| / (10-90 % time). "
+        f"Raw files: {len(valve)} fridge_valve and {len(gvb_raw)} GVBypass samples (about 1.6 s) inside the "
+        "L06 and L07 windows (rows outside them are dropped, so a window edge is a gap). A move is a command change of at least 0.2 turns; speed = 0.8 * |d pot| / (10-90 % time). "
         "Gaps longer than 5 s between samples are never bridged.",
         "", f"**Clock check (raw vs store, RV Pot):** {check}", "",
         "### Run and bypass valves", "", md_table(_summary(moves), "_no moves_\n"),
