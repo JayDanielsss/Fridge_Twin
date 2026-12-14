@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 
 from .. import sources as S
+from ..util import in_intervals
 from .constants import Constant
 
 TRAIN_LOADS = ("L06", "L07")
@@ -36,9 +37,13 @@ class Context:
     windows: list[tuple[pd.Timestamp, pd.Timestamp]]
 
     def raw(self, subsystem: str) -> pd.DataFrame:
-        """Raw frames of every train window, joined (a day shared by two windows is read once)."""
+        """Raw frames of the train windows only, joined (a day shared by two windows is read once).
+
+        Whole days are read, then rows outside every window are dropped: the gap rules of the steps then treat
+        a window edge as a gap, so no close, opening or run is built from data outside L06 / L07."""
         df = pd.concat([S.raw_cryo(self.root, subsystem, a, b) for a, b in self.windows])
-        return df[~df.index.duplicated()].sort_index()
+        df = df[~df.index.duplicated()].sort_index()
+        return df[in_intervals(df.index, [a for a, _ in self.windows], [b for _, b in self.windows])]
 
 
 @dataclass

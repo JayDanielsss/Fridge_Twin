@@ -66,6 +66,18 @@ def test_raw_cryo_only_requested_days(tmp_path, monkeypatch):
         S.raw_cryo(root, "fridge_valve", "2024-07-01", "2024-07-02")
 
 
+def test_context_raw_keeps_only_rows_inside_the_windows(tmp_path):
+    from fridge_twin.actuators import Context
+    root = fake_root(tmp_path)
+    rows = [(f"2024-06-17 {h:02d}:30:00", 1, 0, 0, 0, 0) for h in (1, 5, 9, 12, 15, 20)]
+    write_day(root, "fridge_valve", "2024-06-17", rows)
+    win = [(pd.Timestamp("2024-06-17 04:00", tz=CENTRAL), pd.Timestamp("2024-06-17 10:00", tz=CENTRAL)),
+           (pd.Timestamp("2024-06-17 14:00", tz=CENTRAL), pd.Timestamp("2024-06-17 16:00", tz=CENTRAL))]
+    ctx = Context(root=root, dataset=tmp_path, labels=tmp_path, out=tmp_path, windows=win)
+    got = ctx.raw("fridge_valve")
+    assert [t.hour for t in got.index] == [5, 9, 15]          # 01:30, 12:30 and 20:30 lie outside both windows
+
+
 # ------------------------------------------------------------------ valve speeds
 
 def synthetic_valve(speed=0.075, step=(0.0, 3.0), delay=4.0, seed=0, t_cmd=60.0, dt=1.6, total=240.0):
