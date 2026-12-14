@@ -22,6 +22,8 @@ Point elsewhere with `--data-root` or `FRIDGE_TWIN_DATA`.
 .venv/bin/python -m fridge_twin.labels --ask-rag       # also ask the ELOG RAG about ambiguous cases (cached)
 .venv/bin/python -m fridge_twin.labels --plots         # also write review plots -> outputs/labels/plots/
 .venv/bin/python -m fridge_twin.labels --plots-only F047 B04   # redraw just these close-ups
+.venv/bin/python -m fridge_twin.labels.review --todo   # interactive review: fix times, confirm, note
+.venv/bin/python -m fridge_twin.labels.window F001 --start -10m --end 20:40   # one plot with a proposed range
 ```
 
 Writes `fills.csv`, `non_fills.csv`, `boiloff.csv`, `episodes.csv`, `exclusions.csv`, `logbook_mentions.csv`,
@@ -30,7 +32,17 @@ episodes are in `fridge_twin/labels/quenches.csv`.
 
 The review plots (`plots/index.md`) show one 24 h plot per day and one close-up per fill, boil-off interval,
 non-fill opening and unmatched logbook mention, with the logbook lines printed under each close-up. Record
-verdicts in `plots/review.csv`; regenerating keeps them.
+verdicts in `plots/review.csv` (`verdict` ok / wrong / unsure / exclude, `note`, corrected `new_start` / `new_end`,
+relabelled `new_kind`);
+regenerating keeps them.
+
+`labels.review` opens a window that steps through the events (filters: `--todo`, `--flagged`,
+`--category fill|boiloff|non_fill|mention`, or ids) and saves to `review.csv` as you go: left/right click sets the
+new start/end, `[ ]` `{ }` nudge them by a minute, `1`/`2`/`3` give the verdict ok/wrong/unsure and move on, `4` (or `x`)
+marks the event *exclude* (drop it from the labels), `r` resets the times, `Esc` closes;
+the "relabel as" list on the right changes the event's kind (fill type and mode, boil-off, or a non-fill kind); a note box and a go-to box sit under the plot. `labels.window` draws one event (or any
+`--from`/`--to` window) into `plots/adjust/` with a proposed `--start`/`--end`; `--save` writes it (and `--kind`, `--note`) to
+`review.csv`. The pipeline does not apply the corrections yet.
 
 ## Episode dataset (phase 1, issue #2)
 

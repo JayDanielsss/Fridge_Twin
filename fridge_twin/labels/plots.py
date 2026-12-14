@@ -5,8 +5,9 @@ Writes into `<out>/plots/`:
 - `events/<id>.png`: one close-up per fill, boil-off interval, non-fill opening (not the production
   feed) and unmatched logbook mention, with the logbook lines near it printed under the plot.
 - `index.md`: the events in tables, linked to their plots; cases that need confirmation are flagged.
-- `review.csv`: one row per event with blank `verdict` and `note` columns for the reviewer. Existing
-  verdicts and notes are kept when the plots are regenerated.
+- `review.csv`: one row per event with blank `verdict`, `note`, `new_start`, `new_end` and `new_kind` columns
+  for the reviewer (filled in by hand, `python -m fridge_twin.labels.review` or `labels.window --save`). Rows with
+  anything typed in them are kept when the plots are regenerated.
 
 Each figure stacks the signals the labels come from, on separate axes (one quantity per axis):
 label strip + logbook mentions, run/bypass valve turns, nose level, fridge resistors, magnet LHe,
@@ -120,17 +121,50 @@ def _mention_times(lab) -> pd.DataFrame:
     return m
 
 
-def plot_window(lab, t0: pd.Timestamp, t1: pd.Timestamp, title: str, path: Path,
+def plot_window(lab, t0: pd.Timestamp, t1: pd.Timestamp, title: str, path: Path | None,
                 focus: tuple | None = None, caption: list[str] | None = None, wet_ohm: float | None = None):
+    """Draw the stacked review plot for [t0, t1]. With a path, save it and close the figure; with
+    path=None, return the figure (its axes in `fig.axes`, label strip first) for the caller to add to."""
+    cap = caption or []
+    fig_h = 11.5 + 0.17 * len(cap)
+    fig, axes = plt.subplots(6, 1, sharex=True, figsize=(15, fig_h),
+                             gridspec_kw=dict(height_ratios=HEIGHTS, hspace=0.08))
+    draw_axes(axes, lab, t0, t1, focus=focus, wet_ohm=wet_ohm)
+    fig.legend(handles=legend_handles(), loc="upper center", ncol=5, fontsize=8, frameon=False,
+               bbox_to_anchor=(0.5, 1 - 0.55 / fig_h))
+    fig.suptitle(title, x=0.06, y=1 - 0.12 / fig_h, ha="left", fontsize=12, color=INK)
+    if cap:
+        fig.text(0.06, 0.15 / fig_h, "\n".join(cap), fontsize=8, color=INK, va="bottom", ha="left",
+                 family="monospace")
+    fig.subplots_adjust(left=0.06, right=0.95, top=1 - 1.25 / fig_h, bottom=(0.9 + 0.17 * len(cap)) / fig_h)
+    if path is None:
+        return fig
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+HEIGHTS = [1.1, 1, 1, 1.3, 1, 0.8]  # label strip, valves, nose, resistors, magnet, separator
+
+
+def legend_handles() -> list:
+    handles = [Patch(color=COLORS[k], alpha=0.5, label=NAMES[k]) for k in COLORS]
+    return handles + [Patch(color=GRID, label="production (boosters on)"),
+                      Patch(facecolor="none", edgecolor=INK3, hatch="///", label="excluded from episodes"),
+                      plt.Line2D([], [], color=INK2, ls=(0, (4, 3)), label="episode boundary"),
+                      plt.Line2D([], [], marker="v", color=INK, ls="", label="logbook mention"),
+                      plt.Line2D([], [], marker="v", color=UNMATCHED, ls="", label="unmatched mention")]
+
+
+def draw_axes(axes, lab, t0: pd.Timestamp, t1: pd.Timestamp, focus: tuple | None = None,
+              wet_ohm: float | None = None) -> None:
+    """Draw the six stacked panels for [t0, t1] into `axes` (label strip, valves, nose, resistors,
+    magnet LHe, separator), which must share x."""
     wet_ohm = lab.params["detect"].wet_ohm if wet_ohm is None else wet_ohm
     fr = lab.frame.loc[t0:t1]
     bands = [b for b in _bands(lab) if b[1] >= t0 and b[0] <= t1]
     ment = _mention_times(lab)
     ment = ment[(ment.t >= t0) & (ment.t <= t1)]
-    cap = caption or []
-    fig_h = 11.5 + 0.17 * len(cap)
-    fig, axes = plt.subplots(6, 1, sharex=True, figsize=(15, fig_h),
-                             gridspec_kw=dict(height_ratios=[1.1, 1, 1, 1.3, 1, 0.8], hspace=0.08))
     top, ax_v, ax_n, ax_r, ax_m, ax_s = axes
 
     # production mode and exclusions (background)
@@ -231,23 +265,6 @@ def plot_window(lab, t0: pd.Timestamp, t1: pd.Timestamp, title: str, path: Path,
     ax_s.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M\n%b %d" if step else "%H:%M", tz=TZ))
     ax_s.set_xlabel("US Central", color=INK2, fontsize=8)
 
-    handles = [Patch(color=COLORS[k], alpha=0.5, label=NAMES[k]) for k in COLORS]
-    handles += [Patch(color=GRID, label="production (boosters on)"),
-                Patch(facecolor="none", edgecolor=INK3, hatch="///", label="excluded from episodes"),
-                plt.Line2D([], [], color=INK2, ls=(0, (4, 3)), label="episode boundary"),
-                plt.Line2D([], [], marker="v", color=INK, ls="", label="logbook mention"),
-                plt.Line2D([], [], marker="v", color=UNMATCHED, ls="", label="unmatched mention")]
-    fig.legend(handles=handles, loc="upper center", ncol=5, fontsize=8, frameon=False,
-               bbox_to_anchor=(0.5, 1 - 0.55 / fig_h))
-    fig.suptitle(title, x=0.06, y=1 - 0.12 / fig_h, ha="left", fontsize=12, color=INK)
-    if cap:
-        fig.text(0.06, 0.15 / fig_h, "\n".join(cap), fontsize=8, color=INK, va="bottom", ha="left",
-                 family="monospace")
-    fig.subplots_adjust(left=0.06, right=0.95, top=1 - 1.25 / fig_h, bottom=(0.9 + 0.17 * len(cap)) / fig_h)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=100)
-    plt.close(fig)
-
 
 def _caption(lab, t0, t1, ids: set[str], width: int = 165, limit: int = 14) -> list[str]:
     """Logbook lines in the window, or matched to the event, as 'M001 ECL #5434 07:26 [matched F002] text'."""
@@ -297,7 +314,8 @@ def _write_index(pdir: Path, ev: pd.DataFrame, day_files, wet_ohm: float) -> Non
              "background is production mode (boosters on); the hatched row at the top marks windows excluded "
              "from episodes, with the reason. "
              "Close-ups print the logbook lines in or matched to the window under the plot.", "",
-             "Record your verdicts in `review.csv` (`verdict`: ok / wrong / unsure, plus a `note`); "
+             "Record your verdicts in `review.csv` (`verdict`: ok / wrong / unsure / exclude, a `note`, corrected "
+             "`new_start` / `new_end` times and a corrected `new_kind`), by hand or with `python -m fridge_twin.labels.review`; "
              "regenerating the plots keeps them.", ""]
     sections = [("Fills", ev.category.isin(["top_up", "cold_fill"])), ("Boil-off cooling", ev.category == "boiloff"),
                 ("Valve openings that are not fills", ev.category == "non_fill"),
@@ -329,19 +347,51 @@ def _review_key(df: pd.DataFrame) -> pd.Series:
     return df.start + "|" + group
 
 
+REVIEW_FIELDS = ("verdict", "note", "new_start", "new_end", "new_kind")  # what the reviewer types; kept on regeneration
+VERDICTS = ("ok", "wrong", "unsure", "exclude")  # exclude: drop this event from the labels
+
+
+def read_review(pdir: Path) -> pd.DataFrame:
+    """review.csv as strings, with every reviewer column present (older files lack the newer ones)."""
+    r = pd.read_csv(pdir / "review.csv", dtype=str, keep_default_na=False)
+    for col in REVIEW_FIELDS:
+        if col not in r:
+            r[col] = ""
+    return r
+
+
+def set_review(pdir: Path, event_id: str, start: str, **fields: str) -> pd.Series:
+    """Set reviewer fields (verdict, note, new_start, new_end, new_kind) on the row for `event_id` whose label starts at
+    `start` ('YYYY-MM-DD HH:MM'), and write review.csv. KeyError if there is no such row (e.g. a stale file)."""
+    bad = set(fields) - set(REVIEW_FIELDS)
+    if bad:
+        raise ValueError(f"not a reviewer field: {sorted(bad)}")
+    if fields.get("verdict", "") not in ("",) + VERDICTS:
+        raise ValueError(f"verdict must be one of {VERDICTS} or blank, not {fields['verdict']!r}")
+    r = read_review(pdir)
+    hit = (r.id == event_id) & (r.start == start) & ~r.kind.str.endswith("(no longer labelled)")
+    if hit.sum() != 1:
+        raise KeyError(f"no row for {event_id} starting {start} in {pdir / 'review.csv'}; regenerate the plots")
+    for col, val in fields.items():
+        r.loc[hit, col] = val
+    r.to_csv(pdir / "review.csv", index=False)
+    return r[hit].iloc[0]
+
+
 def _write_review(pdir: Path, ev: pd.DataFrame) -> None:
     path = pdir / "review.csv"
     new = pd.DataFrame(dict(id=ev.id, load=ev.load, kind=ev.kind, start=ev.start.dt.strftime("%Y-%m-%d %H:%M"),
                             end=ev.end.dt.strftime("%Y-%m-%d %H:%M"),
                             needs_confirmation=ev.needs_confirmation, logbook_ids=ev.logbook_ids.fillna(""),
-                            plot=[f"events/{i}.png" for i in ev.id], verdict="", note=""))
+                            plot=[f"events/{i}.png" for i in ev.id], verdict="", note="", new_start="", new_end="",
+                            new_kind=""))
     if path.exists():
-        old = pd.read_csv(path, dtype=str, keep_default_na=False)
-        old = old[(old.get("verdict", "") != "") | (old.get("note", "") != "")]
+        old = read_review(pdir)
+        old = old[(old[list(REVIEW_FIELDS)] != "").any(axis=1)]
         old = old.assign(kind=old.kind.str.replace(" (no longer labelled)", "", regex=False))
         typed = old.set_index(_review_key(old))
         key = _review_key(new)
-        for col in ("verdict", "note"):
+        for col in REVIEW_FIELDS:
             new[col] = key.map(typed[col]).fillna("")
         gone = typed[~typed.index.isin(key)]
         if len(gone):  # keep verdicts on events that no longer exist, so nothing typed is lost
