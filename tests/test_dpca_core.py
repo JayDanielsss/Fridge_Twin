@@ -115,3 +115,28 @@ def test_nonpositive_log_minute_is_not_scorable():
     df.iloc[30, 0] = 0.0
     X = prepare(m, df, seg)
     assert idx[30] not in X.index and idx[31] not in X.index and idx[32] in X.index
+
+
+def test_fit_rows_are_centred_when_a_channel_is_partly_nan():
+    rng = np.random.default_rng(3)
+    n = 2000
+    idx = _idx(n)
+    step = np.where(np.arange(n) < n // 2, 0.0, 3.0)  # x1, x2 step up while x3 is offline
+    df = pd.DataFrame({"x1": rng.normal(size=n) + step, "x2": rng.normal(size=n) + step,
+                       "x3": rng.normal(size=n)}, index=idx)
+    df.loc[idx[n // 2:], "x3"] = np.nan
+    seg = pd.Series("S", index=idx)
+    k = 2
+    m = fit_model(df, ["x1", "x2", "x3"], 1, k, seg, pd.Series(True, index=idx))
+    X = prepare(m, df, seg)
+    assert np.allclose(scores(m, X).mean(axis=0), 0, atol=1e-10)
+    assert (np.diff(m.eigvals) <= 1e-12).all()
+    assert np.isclose(t2(m, X).mean(), k * (len(X) - 1) / len(X))
+    assert np.allclose(reconstruct(fit_model(df, ["x1", "x2", "x3"], 1, 6, seg, pd.Series(True, index=idx)),
+                                   X), df.loc[X.index, ["x1", "x2", "x3"]])
+
+
+def test_mask_not_covering_df_index_warns_nothing():
+    df, seg = _frame()
+    mask = pd.Series(True, index=df.index[:300])
+    fit_model(df, ["x1", "x2"], 1, 2, seg, mask)
