@@ -179,25 +179,34 @@ def test_never_reads_l08_or_test(tmp_path, monkeypatch):
     ds = tmp_path / "ds"
     ds.mkdir()
     store = S.raw_cryo(root, "fridge_valve", "2024-06-05 16:00", "2024-06-05 16:06")["RV Pot"].resample("1min").mean()
-    pd.DataFrame({"act__rv_pos_turns": store}).to_parquet(ds / "train.parquet")
-    pd.DataFrame({"act__rv_pos_turns": store}).to_parquet(ds / "test.parquet")
+    train = pd.DataFrame({"act__rv_pos_turns": store, "act__rv_cmd_turns": store, "act__bv_cmd_turns": 0.0,
+                          "obs__heat_ex_top_ohm": 300.0})
+    train.to_parquet(ds / "train.parquet")
+    train.to_parquet(ds / "test.parquet")
+    labels = tmp_path / "labels"
+    (labels / "cache").mkdir(parents=True)
+    (labels / "cache" / "logbook_entries.json").write_text('[{"id": 1, "log": "ELOG", "date": "2024-01-01 00:00", "author": "a", "category": "c", "subject": "s", "text": "t", "truncated": false}]')
+    pd.DataFrame(columns=["entry", "ref_time", "stated_start", "stated_end"]).to_csv(labels / "logbook_mentions.csv", index=False)
 
     opened = []
     real_csv, real_pq = pd.read_csv, pd.read_parquet
     monkeypatch.setattr(pd, "read_csv", lambda p, *a, **k: (opened.append(str(p)), real_csv(p, *a, **k))[1])
     monkeypatch.setattr(pd, "read_parquet", lambda p, *a, **k: (opened.append(str(p)), real_pq(p, *a, **k))[1])
     out = tmp_path / "out"
-    assert cli.main(["--data-root", str(root), "--dataset", str(ds), "--labels", str(tmp_path / "none"),
+    assert cli.main(["--data-root", str(root), "--dataset", str(ds), "--labels", str(labels),
                      "--out", str(out)]) == 0
     raw_days = {p.split("/")[-2] for p in opened if "cryo_control" in p}
     assert {"2024-06-05", "2024-06-10", "2024-06-21"} <= raw_days
     assert raw_days.isdisjoint({"2024-06-25", "2024-06-26", "2024-07-08", "2024-06-04", "2024-06-22"})
     assert not any(p.endswith("test.parquet") for p in opened)
     assert {"constants.csv", "valve_moves.csv", "report.md"} <= {p.name for p in out.iterdir()}
-    assert (out / "plots" / "valve_moves.png").exists()
-    c = pd.read_csv(out / "constants.csv")
-    assert {"rv_speed_open", "gvb_speed_max", "valve_cmd_delay"} <= set(c.name)
-    assert (c.status == "not_enough_data").all()
+    assert (out / "plots" / "valve_moves.png").exists() and (out / "plots" / "closes_elapsed.png").exists()
+    assert (out / "closes.csv").exists() and "## Interlocks" in (out / "report.md").read_text()
+    c = pd.read_csv(out / "constants.csv", keep_default_na=False)
+    assert {"rv_speed_open", "gvb_speed_max", "valve_cmd_delay", "interlock_fill_timer_default"} <= set(c.name)
+    assert c.set_index("name").loc["interlock_fill_timer_default", "value"] == "off"
+    speed = c[~c.name.str.startswith("interlock_")]
+    assert (speed.status == "not_enough_data").all()
 
 
 # ------------------------------------------------------------------ gaps and the clock check
@@ -252,3 +261,223 @@ def test_clock_check_unverified_without_moving_minutes():
     raw = pd.Series(0.0, index=pd.date_range("2024-06-17", periods=500, freq="1600ms", tz=CENTRAL))
     res = speeds.clock_check(raw, raw.resample("1min").mean())
     assert res["n_minutes"] == 0 and not res["ok"]
+
+
+# ------------------------------------------------------------------ interlocks (#26)
+
+from fridge_twin.actuators import interlocks as il                      # noqa: E402
+
+DAY0 = pd.Timestamp("2024-06-15 12:00:00", tz=CENTRAL)
+
+
+def ramp_cmd(t, start, end, level, rate=0.075):
+    """Command that is 0, ramps to `level` at `start`, holds, ramps back to 0 at `end` (seconds)."""
+    up = np.clip((t - start) * rate, 0, level)
+    down = np.clip((end - t) * rate, 0, level)
+    return np.minimum(up, down)
+
+
+def raw_valves(rv=(10.0, 620.0), bv=(10.0, 630.0), level=3.0, dt=1.6, total=700.0, drop=()):
+    t = np.arange(0, total, dt)
+    df = pd.DataFrame({"Nose LHe Level": 50.0,
+                       "Run Valve": ramp_cmd(t, *rv, level) if rv else 0.0,
+                       "Bypass Valve": ramp_cmd(t, *bv, level) if bv else 0.0}, index=DAY0 + pd.to_timedelta(t, unit="s"))
+    df["RV Pot"], df["BV Pot"] = df["Run Valve"], df["Bypass Valve"]
+    df.index.name = "t"
+    return df.drop(df.index[list(drop)]) if len(drop) else df
+
+
+NO_MENTIONS = pd.DataFrame(columns=["entry", "ref_time", "stated_start", "stated_end"])
+NO_ENTRIES = pd.DataFrame(columns=["id", "log", "date"])
+
+
+def hex_series(raw, value=300.0):
+    return pd.Series(value, index=pd.date_range(raw.index[0].floor("min"), raw.index[-1], freq="1min"))
+
+
+def test_closes_detects_both_valves():
+    raw = raw_valves()
+    c = il.closes(raw, hex_series(raw), NO_MENTIONS, NO_ENTRIES)
+    assert len(c) == 1 and c.valves.iloc[0] == "RV+BV" and bool(c.both_within_30s.iloc[0])
+    assert 560 < c.open_s.iloc[0] < 580                                  # RV open at ~10 s, its close ramp starts at 620 - 40
+    assert abs(c.since_cmd_s.iloc[0] - (c.open_s.iloc[0] - 40.0)) < 4    # the opening ramp is 40 s long
+    assert c.position_after.iloc[0] < 0.05 and not bool(c.operator_logged.iloc[0])
+    assert c.heat_ex_top_max_2min.iloc[0] == 300.0
+
+
+def test_closes_single_valve_and_far_apart_valves_are_separate():
+    raw = raw_valves(bv=(10.0, 400.0))
+    c = il.closes(raw, hex_series(raw), NO_MENTIONS, NO_ENTRIES)
+    assert list(c.valves) == ["BV", "RV"] and not c.both_within_30s.any()
+    assert (c.close_id.nunique() == 2) and c.t.is_monotonic_increasing
+
+
+def test_close_across_a_gap_is_not_a_close():
+    raw = raw_valves()
+    i = int(np.searchsorted((raw.index - raw.index[0]).total_seconds(), 560.0))
+    gappy = raw.drop(raw.index[i:i + 12])                              # 20 s of data lost in the plateau, then it closes
+    assert len(il.closes(gappy, hex_series(raw), NO_MENTIONS, NO_ENTRIES)) == 1        # a short plateau gap does not hide the close
+    raw2 = raw_valves(rv=(10.0, 400.0), bv=None)
+    t = (raw2.index - raw2.index[0]).total_seconds()
+    k = int(np.searchsorted(t, 400 - 20))                              # 100 s hole right across the ramp-down
+    hole = raw2.drop(raw2.index[k:k + 65])
+    assert il.closes(hole, hex_series(raw2), NO_MENTIONS, NO_ENTRIES).empty
+
+
+def test_operator_logged_from_mentions_and_entries():
+    raw = raw_valves()
+    t_close = DAY0 + pd.Timedelta(seconds=580)
+    near = pd.DataFrame({"entry": ["ECL #1"], "ref_time": [str((t_close + pd.Timedelta(minutes=10)).tz_localize(None))],
+                         "stated_start": [None], "stated_end": [None]})
+    far = near.assign(ref_time=str((t_close + pd.Timedelta(minutes=40)).tz_localize(None)))
+    assert il.closes(raw, hex_series(raw), near, NO_ENTRIES).operator_logged.iloc[0]
+    assert il.closes(raw, hex_series(raw), near, NO_ENTRIES).logbook_ids.iloc[0] == "ECL #1"
+    assert not il.closes(raw, hex_series(raw), far, NO_ENTRIES).operator_logged.iloc[0]
+    entries = pd.DataFrame({"id": [77], "log": ["ELOG"], "date": [t_close + pd.Timedelta(minutes=14)]})
+    got = il.closes(raw, hex_series(raw), far, entries)
+    assert got.logbook_ids.iloc[0] == "ELOG #77" and got.operator_logged.iloc[0]
+
+
+def make_closes(open_min, since_min=None, logged=None, pos=0.0):
+    n = len(open_min)
+    since = open_min if since_min is None else since_min
+    return pd.DataFrame({"close_id": [f"C{i:03d}" for i in range(n)],
+                         "t": pd.date_range("2024-06-10", periods=n, freq="1D", tz=CENTRAL),
+                         "valves": "RV+BV", "both_within_30s": True,
+                         "open_s": np.array(open_min) * 60.0, "since_cmd_s": np.array(since) * 60.0,
+                         "position_after": pos, "heat_ex_top_max_2min": 300.0, "logbook_ids": "",
+                         "operator_logged": [False] * n if logged is None else logged})
+
+
+NO_OPENINGS = pd.DataFrame(columns=["t", "valve", "peak_turns", "open_s", "quiet_s", "closed"])
+
+
+def openings_frame(quiet_min, peak=3.0):
+    n = len(quiet_min)
+    return pd.DataFrame({"t": pd.date_range("2024-06-10", periods=n, freq="1D", tz=CENTRAL), "valve": "RV",
+                         "peak_turns": peak, "open_s": np.array(quiet_min) * 60.0,
+                         "quiet_s": np.array(quiet_min) * 60.0, "closed": False})
+
+
+def test_timer_enabled_when_unlogged_closes_cluster():
+    v = il.timer_verdict(make_closes([10.0, 10.1, 10.2, 10.3, 10.4, 3.0, 25.0]), NO_OPENINGS)
+    assert v["verdict"] == "enabled" and v["n"] == 5
+    assert abs(v["limit_min"] - 10.2) < 0.01 and v["spread_min"] <= 0.41
+    assert v["resets_on_command"] is None                                  # no command between opening and close: the clocks cannot be told apart
+
+
+def test_timer_clock_from_opening_when_commands_do_not_restart_it():
+    c = make_closes([10.0, 10.1, 10.2, 10.3], since_min=[10.0, 4.0, 7.0, 2.0])     # commands came mid-way, the close still came at 10 min
+    v = il.timer_verdict(c, NO_OPENINGS)
+    assert v["verdict"] == "enabled" and v["resets_on_command"] is False
+
+
+def test_logged_closes_do_not_make_a_timer():
+    c = make_closes([10.0, 10.1, 10.2, 10.3, 10.4], logged=[True] * 5)
+    assert il.timer_verdict(c, NO_OPENINGS)["verdict"] == "unknown"
+
+
+def test_timer_resets_on_command():
+    c = make_closes([14.0, 31.0, 22.0, 45.0, 18.0], since_min=[10.0, 10.2, 10.1, 10.4, 10.3])
+    v = il.timer_verdict(c, NO_OPENINGS)
+    assert v["verdict"] == "enabled" and v["resets_on_command"] is True and abs(v["limit_min"] - 10.2) < 0.01
+
+
+def test_timer_disabled_when_long_openings_untouched():
+    v = il.timer_verdict(make_closes([3.0, 25.0]), openings_frame([15.0, 17.0, 686.0]))
+    assert v["verdict"] == "disabled" and v["n"] == 3
+    assert il.timer_verdict(make_closes([3.0, 25.0]), openings_frame([15.0, 17.0, 5.0]))["verdict"] == "unknown"
+    assert il.timer_verdict(make_closes([3.0]), openings_frame([15.0, 17.0, 20.0], peak=0.3))["verdict"] == "unknown"   # a trickle feed is not a fill
+
+
+def test_timer_unknown_with_two_cases():
+    v = il.timer_verdict(make_closes([10.0, 10.1]), NO_OPENINGS)
+    assert v["verdict"] == "unknown" and v["n"] == 2 and np.isnan(v["limit_min"])
+
+
+def test_openings_that_outlast_a_cluster_contradict_it():
+    v = il.timer_verdict(make_closes([10.0, 10.1, 10.2]), openings_frame([20.0, 25.0, 30.0]))
+    assert v["verdict"] == "disabled" and "not a timer" in v["evidence"] and v["member_ids"] == []
+    assert il.timer_verdict(make_closes([10.0, 10.1, 10.2]), openings_frame([20.0, 25.0, 9.0]))["verdict"] == "enabled"
+
+
+def hex_inputs(wet_from, close_at=None, minutes=30, open_until=None):
+    idx = pd.date_range("2024-06-15 12:00", periods=minutes, freq="1min", tz=CENTRAL)
+    hex_ = pd.Series(np.where(np.arange(minutes) >= wet_from, 1500.0, 300.0), index=idx)
+    open_ = pd.Series(np.arange(minutes) < (open_until if open_until is not None else minutes), index=idx)
+    c = make_closes([20.0] * 3)
+    c["t"] = idx[0] + pd.Timedelta(minutes=close_at if close_at is not None else 5) + pd.Timedelta(seconds=20)
+    c["heat_ex_top_max_2min"] = [hex_.loc[:t].iloc[-3:].max() for t in c.t]
+    return c.iloc[:1], open_, hex_
+
+
+def test_heatex_enabled():
+    c, open_, hex_ = hex_inputs(wet_from=10, close_at=10, open_until=11)
+    v = il.heatex_verdict(c, open_, hex_)
+    assert v["verdict"] == "enabled" and v["n"] == 1
+
+
+def test_heatex_disabled_when_wet_and_open():
+    c, open_, hex_ = hex_inputs(wet_from=10, close_at=2)                 # valve stays open 20 min after it went wet
+    v = il.heatex_verdict(c, open_, hex_)
+    assert v["verdict"] == "disabled" and v["n"] == 1          # one 20-minute run
+    c, open_, hex_ = hex_inputs(wet_from=100, close_at=2)                # never wet: nothing to say
+    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
+    c, open_, hex_ = hex_inputs(wet_from=10, close_at=2, open_until=11)  # wet but the valve closed within a minute
+    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
+
+
+def test_heatex_valve_left_open_wet_beats_a_close_at_the_crossing():
+    c, open_, hex_ = hex_inputs(wet_from=10, close_at=10)                 # closed at the crossing, but the valve stays open 20 min
+    v = il.heatex_verdict(c, open_, hex_)
+    assert v["verdict"] == "disabled" and "operators" in v["evidence"] and v["member_ids"] == []
+
+
+def test_heatex_logged_close_is_not_a_trip():
+    c, open_, hex_ = hex_inputs(wet_from=10, close_at=10, open_until=11)
+    c["operator_logged"] = True
+    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
+
+
+@pytest.mark.parametrize("timer", ["enabled", "disabled", "unknown"])
+@pytest.mark.parametrize("heatex", ["enabled", "disabled", "unknown"])
+def test_defaults_rule(timer, heatex):
+    t = dict(verdict=timer, limit_min=10.2 if timer == "enabled" else float("nan"),
+             resets_on_command=False if timer == "enabled" else None, n=5, spread_min=0.4, evidence="e", member_ids=[])
+    h = dict(verdict=heatex, n=2, evidence="e", member_ids=[])
+    rows = {c.name: c for c in il.interlock_constants(t, h, make_closes([10.0]))}
+    assert rows["interlock_heatex_top_default"].value == ("off" if heatex == "disabled" else "on")
+    assert rows["interlock_fill_timer_default"].value == ("on" if timer == "enabled" else "off")
+    assert rows["interlock_heatex_top_default"].status == rows["interlock_fill_timer_default"].status == "default"
+    assert rows["interlock_heatex_top_verdict"].value == heatex and rows["interlock_fill_timer_verdict"].value == timer
+    assert rows["interlock_fill_timer_verdict"].status == "verdict"
+    assert (rows["interlock_fill_timer_limit_min"].status == "measured") == (timer == "enabled")
+    assert {"interlock_trip_position_turns", "interlock_fill_timer_resets_on_command"} <= set(rows)
+
+
+def test_constants_csv_stays_readable(tmp_path):
+    t = dict(verdict="enabled", limit_min=10.2, resets_on_command=True, n=5, spread_min=0.4, evidence="e", member_ids=["C000", "C001"])
+    h = dict(verdict="unknown", n=0, evidence="e", member_ids=[])
+    write_constants(il.interlock_constants(t, h, make_closes([10.0, 10.1], pos=0.5)), tmp_path / "c.csv")
+    c = pd.read_csv(tmp_path / "c.csv", keep_default_na=False).set_index("name")
+    assert c.loc["interlock_fill_timer_verdict", "value"] == "enabled"
+    assert c.loc["interlock_fill_timer_resets_on_command", "value"] == "yes"
+    assert float(c.loc["interlock_trip_position_turns", "value"]) == 0.5
+    assert c.loc["interlock_fill_timer_limit_min", "n_events"] == 5
+
+
+def test_openings_quiet_stretch_and_peak():
+    raw = raw_valves(rv=(10.0, 620.0), bv=None, level=3.0)
+    o = il.openings(raw)
+    assert len(o) == 1 and o.valve.iloc[0] == "RV" and o.peak_turns.iloc[0] == 3.0 and bool(o.closed.iloc[0])
+    assert 520 < o.quiet_s.iloc[0] < 600                                  # from the end of the opening ramp to the start of the close
+
+
+def test_openings_of_both_valves_are_one_opening():
+    assert len(il.openings(raw_valves())) == 1                            # RV and BV opened together
+    assert len(il.openings(raw_valves(bv=(300.0, 650.0)))) == 2
+
+
+def test_short_clock_readings_are_no_timer():
+    c = make_closes([0.1, 0.1, 0.2, 0.3], since_min=[0.0, 0.0, 0.0, 0.0])      # pulses: command right before the close
+    assert il.timer_verdict(c, NO_OPENINGS)["verdict"] == "unknown"
