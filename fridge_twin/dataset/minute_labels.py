@@ -87,6 +87,19 @@ def nose_stale(nose: pd.Series, min_minutes: int = STALE_MIN_MINUTES) -> pd.Seri
     return pd.Series(stale, index=nose.index)
 
 
+# The coldest any resistor reads in L06-L08 (1-minute means, about 1 K): Heat-Ex Bottom ~1459 ohm,
+# Ann-Plate Top ~1506 ohm. Heat-Ex Top reached 1707 ohm with the fridge near 23 Torr, colder than any sensor at
+# 1 K: a sensor fault, not liquid (Confluence "How to identify the fridge LHe level": "sometimes, Heat-Ex Top also
+# shows abnormal behavior"). The ECL #5863 upticks (26 Jun 2024, <= ~1250 ohm) stay below it. Jay, 2026-12-13.
+HEAT_EX_TOP_FAULT_OHM = 1510.0
+
+
+def heat_ex_top_fault(hx_top: pd.Series, limit: float = HEAT_EX_TOP_FAULT_OHM) -> pd.Series:
+    """True where Heat-Ex Top reads above `limit`: colder than any resistor reads, so a faulty reading.
+    Marked only; each twin decides how to treat it. False where the reading is missing."""
+    return (hx_top > limit).fillna(False).astype(bool)
+
+
 def nose_fault(nose: pd.Series, ap_top: pd.Series, p: Params = Params()) -> pd.Series:
     """True where the probe reads full (>= `full_nose_pct`) while Ann-Plate Top reads dry
     (< `nose_fault_ap_ohm`): a false 100 % (seen Jul 6-7 2024 in L08, Cernox 7 at 44-77 K). Same rule as #1;

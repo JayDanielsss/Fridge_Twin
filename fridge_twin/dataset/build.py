@@ -14,7 +14,7 @@ from ..util import in_intervals
 from .card import write_card, write_plots
 from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
 from ..labels.microwaves import microwaves_on
-from .minute_labels import STALE_MIN_MINUTES, minute_labels, nose_fault, nose_stale
+from .minute_labels import HEAT_EX_TOP_FAULT_OHM, STALE_MIN_MINUTES, heat_ex_top_fault, minute_labels, nose_fault, nose_stale
 from .saturation import SATURATION, flag_column, saturated
 from .setpoint import SetpointParams, infer, mark_dry
 
@@ -53,6 +53,7 @@ DERIVED: list[ChannelSpec] = [
     _c("lbl__excluded_reason", "", "labels:#1", "why the minute is outside an episode (#1 exclusions: production, quench, no_fill, atm_window, ...)"),
     _c("lbl__nose_level_stale", "bool", "derived:nose", f"nose level exactly flat >= {STALE_MIN_MINUTES} min mid-range (probe in HOLD, ~30 min updates; inferred)"),
     _c("lbl__nose_level_fault", "bool", "derived:nose", f"probe reads >= {Params().full_nose_pct:g} % while Ann-Plate Top reads dry (< {Params().nose_fault_ap_ohm:g} ohm): a false full reading"),
+    _c("lbl__heat_ex_top_fault", "bool", "derived:heat_ex_top", f"Heat-Ex Top reads above {HEAT_EX_TOP_FAULT_OHM:g} ohm, colder than any resistor reads at ~1 K: a faulty reading (marked only)"),
     _c("lbl__microwaves_on", "bool", "derived:splitter", "microwaves on, from the splitter temperature (labels.microwaves); microwaves on is production"),
     *[_c(flag_column(col, side), "bool", "derived:saturation",
          f"{col} saturated: {'at or above' if side == 'high' else 'at or below'} {limit:g}, true value at or beyond it")
@@ -96,6 +97,7 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
     f = pd.concat([f, lbl], axis=1)
     f["lbl__nose_level_stale"] = nose_stale(f.obs__nose_lhe_pct)
     f["lbl__nose_level_fault"] = fault
+    f["lbl__heat_ex_top_fault"] = heat_ex_top_fault(f.obs__heat_ex_top_ohm)
     f["lbl__microwaves_on"] = microwaves
     f = pd.concat([f, saturated(f)], axis=1)
     segs.insert(0, "load", load.load_id)

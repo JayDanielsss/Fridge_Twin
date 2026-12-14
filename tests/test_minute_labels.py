@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
-from fridge_twin.dataset.minute_labels import minute_labels, nose_fault, nose_stale
+from fridge_twin.dataset.minute_labels import HEAT_EX_TOP_FAULT_OHM, heat_ex_top_fault, minute_labels, nose_fault, nose_stale
 
 
 def T(s):
@@ -198,3 +198,9 @@ def test_boiloff_beats_microwaves_on():
     out = minute_labels(IDX, lab, PUMP, microwaves=mw)
     assert out.loc[T("2024-06-17 14:30"), "lbl__mode"] == "boiloff"
     assert out.loc[T("2024-06-17 16:00"), "lbl__mode"] == "production"
+
+
+def test_heat_ex_top_above_the_coldest_resistor_reading_is_a_fault():
+    """Heat-Ex Bottom/Ann-Plate Top never read above ~1459/1506 ohm (about 1 K); Heat-Ex Top reached 1707 at ~23 Torr."""
+    hx = pd.Series([1080.0, 1320.0, 1505.0, HEAT_EX_TOP_FAULT_OHM, 1707.0, np.nan])
+    assert heat_ex_top_fault(hx).tolist() == [False, False, False, False, True, False]

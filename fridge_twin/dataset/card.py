@@ -27,7 +27,14 @@ TE_COLOR = "#008a17"
 
 KNOWN_ISSUES = [
     "**Insert 5** (`obs__insert_5_ohm`) reads open: a known bad channel.",
-    "**Heat-Ex Top** was unstable in May 2024; that is before these loads, but check it before trusting it.",
+    "**Heat-Ex Top** is a known abnormal channel (Confluence 'How to identify the fridge LHe level'; ECL #5176, "
+    "May 2024). Above 1510 ohm it reads colder than any resistor does at ~1 K (Heat-Ex Bottom tops at ~1459, "
+    "Ann-Plate Top at ~1506), up to 1707 ohm near 23 Torr: marked `lbl__heat_ex_top_fault`, not masked. The 26 Jun "
+    "2024 'discontinuous upticks' (ECL #5863, 06:15-06:40, up to ~1250 ohm as 1-min means) stay below it and may be "
+    "physical: the level was falling with the fridge pressure cycling 560-640 Torr.",
+    "**Separator Bottom and Ann-Plate Bar** are faulty sensors ('show wrong numbers', same Confluence page). "
+    "Ann-Plate Bar is pinned at ~5052 ohm. Separator Bottom reads 64-70 ohm but tracks Separator Top: use it only "
+    "standardised per channel, never with a resistor threshold (ADR-0003).",
     f"**Fridge/100** (`obs__fridge_100_torr`) saturates at {FRIDGE_100_SATURATION_TORR:g} Torr; at or above "
     f"{FRIDGE_100_SWITCH_TORR:g} Torr use Fridge/1000. `der__fridge_t_k` does this switch.",
     "**Cernox 7/8 and Insert 1-8** exist only on the production insert. They are blanked (NaN) in L06 "
@@ -45,7 +52,10 @@ KNOWN_ISSUES = [
     "CONT/HOLD mode is not recorded.",
     "**Microwaves on is production** (`lbl__microwaves_on`, from the splitter temperature): polarizing can "
     "start before the boosters come on (Jun 28 2024 19:04, ECL #5935), and those minutes are `production`, "
-    "not hold. L06 has no splitter data (calibration insert) and is taken as microwaves off.",
+    "not hold. L06 has no splitter data (calibration insert) and is microwaves off: the shift forms log "
+    "'Microwave frequency (MHz) 0 0' and magnet current 0 on 7-9 Jun (ECL #5448, #5461, #5473), and the 227 pol "
+    "minutes (6-7 Jun) show EIP 0 and EIO at room temperature. L08 pol data end Jul 6 21:10: the last ~41 h are "
+    "taken as microwaves off, unconfirmed. (The cryo `Microwave A/B` thermocouples do not respond to the microwaves.)",
     "**Saturated readings** (`lbl__sat_*`): a channel at its sensor's limit, where the true value is at or "
     "beyond it (nose probe at 100 % or at/below 0 %, Fridge/100, separator and magnet return pressure, MagRet "
     "bypass flow). Marked only; each twin decides how to treat them. Limits in `fridge_twin/dataset/saturation.py`.",
