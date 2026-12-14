@@ -3,7 +3,7 @@
     python -m fridge_twin.actuators            # outputs/dataset + raw cryo_control days -> outputs/actuators/
 
 Only the L06 and L07 loads are used (train split); L08 and `test.parquet` are never read.
-Modules: `speeds` (valve speeds and its report section), `constants` (constants.csv rows), `report` (joins sections).
+Modules: `speeds` (valve speeds), `interlocks`, `lags` (events, lag matrix, milestones), `constants` (constants.csv rows), `report` (joins sections).
 Each step module owns a `*_section(ctx) -> Section`; `__main__.STEPS` lists them and `report` stays generic.
 """
 

@@ -539,3 +539,153 @@ def test_openings_of_both_valves_are_one_opening():
 def test_short_clock_readings_are_no_timer():
     c = make_closes([0.1, 0.1, 0.2, 0.3], since_min=[0.0, 0.0, 0.0, 0.0])      # pulses: command right before the close
     assert il.timer_verdict(c, NO_OPENINGS)["verdict"] == "unknown"
+
+
+# ------------------------------------------------------------------ events, lag matrix, milestones (#27)
+
+def minute_index(n, start="2024-06-06 08:00"):
+    return pd.date_range(pd.Timestamp(start, tz=CENTRAL), periods=n, freq="1min", name="t")
+
+
+def first_order(n, t0, delay, tau, amp=10.0, noise=0.1, seed=0):
+    """Flat series at 5 with a first-order step (delay, tau in minutes) starting at minute `t0`."""
+    rng = np.random.default_rng(seed)
+    m = np.arange(n) - t0
+    y = 5.0 + np.where(m >= delay, amp * (1 - np.exp(-(m - delay) / tau)), 0.0)
+    return pd.Series(y + rng.normal(0, noise, n), index=minute_index(n))
+
+
+def test_response_first_order():
+    from fridge_twin.actuators import lags
+    s = first_order(300, 60, delay=7, tau=12)
+    r = lags.response(s, s.index[60])
+    assert r["responded"]
+    assert abs(r["dead_min"] - 7) <= 1 and abs(r["tau_min"] - 12) <= 1
+
+
+def test_no_response_flat():
+    from fridge_twin.actuators import lags
+    s = pd.Series(np.random.default_rng(1).normal(5, 0.1, 300), index=minute_index(300))
+    s.iloc[100:] = 5.0 + np.random.default_rng(2).normal(0, 0.1, 200)
+    r = lags.response(s, s.index[60])
+    assert not r["responded"] and np.isnan(r["dead_min"])
+
+
+def event_frame(rows):
+    """rows: (action, minute offset, direction) -> the events() contract, all kept."""
+    idx = minute_index(2000)
+    return pd.DataFrame([dict(event_id=f"E{i:04d}", action=a, t=idx[m], direction=d, size=1.0, kept=True, drop_reason="")
+                         for i, (a, m, d) in enumerate(rows)])
+
+
+def test_overlapping_events_dropped_with_reason():
+    from fridge_twin.actuators import lags
+    idx = minute_index(1000)
+    df = pd.DataFrame({"act__rv_cmd_turns": 0.0, "act__bv_cmd_turns": 0.0, "act__gvb_pos_turns": 0.0,
+                       "act__sep_setpoint_slm": 20.0}, index=idx)
+    df.iloc[300:, df.columns.get_loc("act__rv_cmd_turns")] = 3.0          # valve opens at 300 ...
+    df.iloc[300:, df.columns.get_loc("act__sep_setpoint_slm")] = 10.0     # ... and the separator changes the same minute
+    df.iloc[600:, df.columns.get_loc("act__gvb_pos_turns")] = 0.5         # a lone GVB step, quiet before it
+    df.iloc[620:, df.columns.get_loc("act__gvb_pos_turns")] = 1.0         # a second one 20 min later: not quiet
+    fills = pd.DataFrame({"fill_id": ["F1"], "start": ["2024-06-06 13:00"], "end": ["2024-06-06 13:40"],
+                          "max_run_turns": [3.0], "max_bypass_turns": [0.0]})     # idx[300] is 13:00 Central
+    ev = lags.events(df, fills, fills.iloc[:0].rename(columns={"fill_id": "non_fill_id"}))
+    assert list(ev.columns[:7]) == ["event_id", "action", "t", "direction", "size", "kept", "drop_reason"]
+    by = {(r.action, r.t): r for r in ev.itertuples()}
+    rv, sep = by[("rv", idx[300])], by[("sep", idx[300])]
+    assert not rv.kept and not sep.kept                                   # never attributed to both
+    assert "overlap" in rv.drop_reason and "overlap" in sep.drop_reason
+    g1, g2 = by[("gvb", idx[600])], by[("gvb", idx[620])]
+    assert not g2.kept and "30 min" in g2.drop_reason                    # 20 min after another action change
+    assert g1.kept and g1.drop_reason == ""                              # its follower is 20 min away: no overlap
+
+
+def matrix_inputs(n_events, respond=True, gap=300):
+    """One action ('rv') with `n_events` well-spaced events; obs 'obs__x' steps after each (or stays flat)."""
+    n = gap * (n_events + 1)
+    idx = minute_index(n)
+    obs = pd.Series(np.random.default_rng(3).normal(5, 0.1, n), index=idx)
+    rows = []
+    for k in range(n_events):
+        t0 = gap * (k + 1)
+        if respond:
+            obs += first_order(n, t0, delay=7, tau=12, seed=k).to_numpy() - 5.0
+        rows.append(("rv", t0, "open"))
+    df = pd.DataFrame({"obs__x": obs, "act__rv_cmd_turns": 0.0}, index=idx)
+    return df, event_frame(rows)
+
+
+def test_cell_no_response_below_n3():
+    from fridge_twin.actuators import lags
+    df, ev = matrix_inputs(2)
+    m = lags.lag_matrix(df, ev, ["obs__x"]).set_index(["action", "observation"])
+    cell = m.loc[("rv", "obs__x")]
+    assert cell.n == 2 and cell.status == "no response"
+    df, ev = matrix_inputs(5)
+    cell = lags.lag_matrix(df, ev, ["obs__x"]).set_index(["action", "observation"]).loc[("rv", "obs__x")]
+    assert cell.n == 5 and cell.status == "response" and cell.response_frac == 1.0
+    assert abs(cell.dead_median - 7) <= 1 and abs(cell.tau_median - 12) <= 1
+    df, ev = matrix_inputs(5, respond=False)
+    cell = lags.lag_matrix(df, ev, ["obs__x"]).set_index(["action", "observation"]).loc[("rv", "obs__x")]
+    assert cell.status == "no response" and cell.response_frac < 0.5
+
+
+def test_matrix_has_a_row_for_every_action_and_column():
+    from fridge_twin.actuators import lags
+    df, ev = matrix_inputs(4)
+    m = lags.lag_matrix(df, ev, ["obs__x"])
+    assert list(m.columns) == ["action", "observation", "dead_median", "dead_iqr", "tau_median", "tau_iqr", "n",
+                               "response_frac", "xcorr_lag", "status"]
+    assert set(m.action) == {"rv", "bv", "gvb", "sep"} and len(m) == 4
+    assert (m[m.action != "rv"].status == "no response").all() and (m[m.action != "rv"].n == 0).all()
+
+
+def test_milestones_order_and_blanks():
+    from fridge_twin.actuators import lags
+    idx = minute_index(400)
+    df = pd.DataFrame({"obs__ann_plate_top_ohm": 1000.0, "obs__nose_lhe_pct": 0.0, "obs__heat_ex_bottom_ohm": 1000.0,
+                       "obs__heat_ex_top_ohm": 1000.0, "der__fridge_t_k": 1.2}, index=idx)
+    for col, step, val in [("obs__ann_plate_top_ohm", 5, 1500.0), ("obs__nose_lhe_pct", 12, 100.0),
+                           ("obs__heat_ex_bottom_ohm", 20, 1430.0)]:
+        df.iloc[10 + step:, df.columns.get_loc(col)] = val                 # top-up: opens at minute 10
+    for col, val in [("obs__ann_plate_top_ohm", 1000.0), ("obs__nose_lhe_pct", 0.0), ("obs__heat_ex_bottom_ohm", 1000.0)]:
+        df.iloc[100:, df.columns.get_loc(col)] = val                       # everything dries out before the cold fill
+    df.iloc[210 + 5:, df.columns.get_loc("obs__ann_plate_top_ohm")] = 1500.0     # cold fill at 210: nose never fills
+    df.iloc[210 + 30:, df.columns.get_loc("obs__heat_ex_top_ohm")] = 1450.0
+    df.iloc[210 + 30:, df.columns.get_loc("obs__heat_ex_bottom_ohm")] = 1450.0
+    fills = pd.DataFrame({"fill_id": ["F1", "F2"], "type": ["top_up", "cold_fill"],
+                          "start": [idx[10].tz_localize(None).strftime("%Y-%m-%d %H:%M"), idx[210].tz_localize(None).strftime("%Y-%m-%d %H:%M")],
+                          "end": [idx[30].tz_localize(None).strftime("%Y-%m-%d %H:%M")] * 2})
+    m = lags.milestones(df, fills).set_index("fill_id")
+    assert list(lags.milestones(df, fills).columns) == ["fill_id", "type", "t_open", "ap_top_min", "nose100_min",
+                                                        "heatex_bottom_min", "heatex_top_min"]
+    a, b = m.loc["F1"], m.loc["F2"]
+    assert (a.ap_top_min, a.nose100_min, a.heatex_bottom_min) == (5, 12, 20) and pd.isna(a.heatex_top_min)
+    assert a.ap_top_min < a.nose100_min < a.heatex_bottom_min
+    assert b.ap_top_min == 5 and pd.isna(b.nose100_min) and b.heatex_top_min == 30 and pd.isna(b.heatex_bottom_min)
+
+
+def test_milestone_heatex_bottom_follows_bath_temperature():
+    from fridge_twin.actuators import lags
+    idx = minute_index(120)
+    df = pd.DataFrame({"obs__ann_plate_top_ohm": 1000.0, "obs__nose_lhe_pct": 0.0, "obs__heat_ex_top_ohm": 0.0,
+                       "obs__heat_ex_bottom_ohm": 1300.0, "der__fridge_t_k": 4.0}, index=idx)     # 1300 ohm is wet at 4 K (~1255)
+    fills = pd.DataFrame({"fill_id": ["F1"], "type": ["top_up"], "start": [idx[10].tz_localize(None).strftime("%Y-%m-%d %H:%M")],
+                          "end": [idx[20].tz_localize(None).strftime("%Y-%m-%d %H:%M")]})
+    assert lags.milestones(df, fills).heatex_bottom_min.iloc[0] == 0          # a fixed 1400 ohm would call it dry
+
+
+def test_history_rounds_up_to_5():
+    from fridge_twin.actuators import lags
+    obs = [f"obs__o{i}" for i in range(5)]
+    base = dict(dead_iqr=1.0, tau_iqr=1.0, response_frac=1.0, xcorr_lag=0, status="response")
+    def mat(totals):
+        return pd.DataFrame([dict(action="rv", observation=o, dead_median=d, tau_median=t, n=6, **base)
+                             for o, (d, t) in zip(obs, totals)])
+    c = lags.history_constant(mat([(10, 5), (12, 6), (14, 4), (15, 4), (16, 5)]), obs)       # sums 15,18,18,19,21 -> p90 20.2
+    assert c.name == "obs_history_min" and c.value == 25 and c.status == "measured" and c.unit == "min"
+    c = lags.history_constant(mat([(10, 5)] * 5), obs)
+    assert c.value == 15                                                      # exactly 15 stays 15
+    none = mat([(10, 5)] * 5).assign(status="no response")
+    c = lags.history_constant(none, obs)
+    assert c.status == "not_enough_data" and np.isnan(c.value)

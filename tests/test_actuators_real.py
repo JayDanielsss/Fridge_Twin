@@ -98,3 +98,71 @@ def test_interlock_constants_are_complete(interlock_run):
     assert names == {"interlock_heatex_top_verdict", "interlock_heatex_top_default", "interlock_fill_timer_verdict",
                      "interlock_fill_timer_limit_min", "interlock_fill_timer_resets_on_command",
                      "interlock_fill_timer_default", "interlock_trip_position_turns"}
+
+
+# ------------------------------------------------------------------ events, lag matrix, milestones (#27)
+
+@pytest.fixture(scope="module")
+def lag_run(tmp_path_factory):
+    """lag_section on the real train data, into pytest's tmp dir; the files it opens are recorded."""
+    from fridge_twin.actuators import Context, lags, train_windows
+    opened, real_csv, real_pq = [], pd.read_csv, pd.read_parquet
+    mp = pytest.MonkeyPatch()
+    mp.setattr(pd, "read_csv", lambda p, *a, **k: (opened.append(str(p)), real_csv(p, *a, **k))[1])
+    mp.setattr(pd, "read_parquet", lambda p, *a, **k: (opened.append(str(p)), real_pq(p, *a, **k))[1])
+    out = tmp_path_factory.mktemp("lags")
+    ctx = Context(root=ROOT, dataset=TRAIN.parent, labels=REPO / "outputs" / "labels", out=out, windows=train_windows(ROOT))
+    if not (REPO / "outputs" / "obs_select" / "selection.csv").exists() or not (ctx.labels / "fills.csv").exists():
+        mp.undo()
+        pytest.skip("outputs/obs_select/selection.csv or outputs/labels/fills.csv not available")
+    try:
+        section = lags.lag_section(ctx)
+    finally:
+        mp.undo()
+    return ctx, section, opened
+
+
+def test_matrix_reads_only_train(lag_run):
+    ctx, _, opened = lag_run
+    assert not any(p.endswith("test.parquet") for p in opened)
+    assert any(p.endswith("train.parquet") for p in opened)
+    train = pd.read_parquet(TRAIN, columns=["lbl__split"])
+    assert (train.lbl__split == "train").all()
+    ev = pd.read_csv(ctx.out / "events.csv", parse_dates=["t"])
+    assert (pd.to_datetime(ev.t, utc=True) <= pd.Timestamp("2024-06-21 12:00", tz=CENTRAL)).all()      # L07 ends Jun 21
+
+
+def test_matrix_has_four_rows_per_kept_observation(lag_run):
+    ctx, _, _ = lag_run
+    sel = pd.read_csv(REPO / "outputs" / "obs_select" / "selection.csv")
+    n_obs = int((sel.kept.astype(bool) & ~sel.channel.str.startswith("act__")).sum())
+    m = pd.read_csv(ctx.out / "lag_matrix.csv")
+    assert len(m) == 4 * n_obs and set(m.action) == {"rv", "bv", "gvb", "sep"} and m.observation.nunique() == n_obs
+    assert (ctx.out / "plots" / "lag_matrix.png").exists()
+
+
+def test_rv_ann_plate_top_dead_time_is_finite_for_top_ups(lag_run):
+    from fridge_twin.actuators import lags
+    ctx, _, _ = lag_run
+    m = pd.read_csv(ctx.out / "lag_matrix.csv").set_index(["action", "observation"])
+    cell = m.loc[("rv", "obs__ann_plate_top_ohm")]
+    assert cell.n >= 3 and np.isfinite(cell.dead_median) and cell.status == "response"
+    ev = pd.read_csv(ctx.out / "events.csv")
+    fills = pd.read_csv(REPO / "outputs" / "labels" / "fills.csv").set_index("fill_id")
+    top_ups = ev[(ev.action == "rv") & ev.kept & (ev.direction == "open") & (ev.source.map(fills.type) == "top_up")]
+    assert len(top_ups) >= 3
+
+
+def test_every_dropped_event_has_a_reason(lag_run):
+    ctx, _, _ = lag_run
+    ev = pd.read_csv(ctx.out / "events.csv", keep_default_na=False)
+    assert ((ev.kept == False) == (ev.drop_reason != "")).all() and len(ev) > ev.kept.sum() > 0  # noqa: E712
+
+
+def test_milestones_cover_train_fills_only(lag_run):
+    ctx, section, _ = lag_run
+    ms = pd.read_csv(ctx.out / "milestones.csv")
+    fills = pd.read_csv(REPO / "outputs" / "labels" / "fills.csv")
+    assert set(ms.fill_id) == set(fills[fills.load.isin(["L06", "L07"])].fill_id)
+    assert ms.heatex_bottom_min[ms.type == "cold_fill"].isna().all() and ms.heatex_top_min[ms.type == "top_up"].isna().all()
+    assert [c.name for c in section.constants] == ["obs_history_min"]
