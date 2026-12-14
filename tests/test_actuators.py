@@ -1100,3 +1100,44 @@ def test_report_starts_with_a_constants_summary_and_a_confirm_list(tmp_path):
     assert "For Jay to confirm" in summary and "interlock_fill_timer_verdict" in summary and "58 openings stayed open" in summary
     assert "PID: 2 instability episodes" in summary
     assert "prime_minutes_top_up" in summary and "procedure value" in summary
+
+
+def pid_section_body(tmp_path, amps):
+    from fridge_twin.actuators import Context, pid
+    df, seg = saw_frame(amps)
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    df.to_parquet(ds / "train.parquet")
+    seg.to_csv(ds / "setpoint_segments.csv", index=False)
+    return pid.pid_section(Context(root=tmp_path, dataset=ds, labels=tmp_path, out=tmp_path, windows=[]))
+
+
+def test_pid_sentences_do_not_touch_a_table(tmp_path):
+    lines = pid_section_body(tmp_path, [0.01] * 19 + [0.1]).body.splitlines()
+    for a, b in zip(lines, lines[1:]):
+        assert not (a.startswith("|") and b.strip() and not b.startswith("|")), f"{b!r} follows a table row"
+
+
+def test_pid_nose_clause_branches():
+    from fridge_twin.actuators import pid
+    hi = pd.DataFrame({"nose_pct_median": [100.0, 98.0]})
+    lo = pd.DataFrame({"nose_pct_median": [100.0, 40.0]})
+    assert "does not match a falling nose" in pid.nose_clause(hi) and "98 to 100 %" in pid.nose_clause(hi)
+    assert "does not match" not in pid.nose_clause(lo) and "consistent with a dropping nose" in pid.nose_clause(lo)
+    assert "unknown" in pid.nose_clause(pd.DataFrame({"nose_pct_median": [np.nan]}))
+    assert "No episode" in pid.nose_clause(hi.iloc[0:0])
+
+
+def test_pid_report_compares_episode_with_the_logs(tmp_path):
+    s = pid_section_body(tmp_path, [0.01] * 19 + [0.1])
+    assert "flagged episodes occurred at nose level 70 %, so some are consistent with a dropping nose level" in s.body   # saw_frame: nose 70
+
+
+def test_pid_confirm_line_single_value_and_unknown_nose():
+    from fridge_twin.actuators import pid
+    one = pd.DataFrame({"amplitude_turns": [0.235], "nose_pct_median": [100.0]})
+    assert pid.confirm_line(19, one) == \
+        "PID instability episodes (relative, top 5 % of 19 segments): 1, amplitude 0.235 turns, nose level 100 %"
+    two = pd.DataFrame({"amplitude_turns": [0.2, 0.3], "nose_pct_median": [np.nan, np.nan]})
+    line = pid.confirm_line(40, two)
+    assert "amplitude 0.200 to 0.300 turns" in line and "nose level unknown" in line and "nan" not in line

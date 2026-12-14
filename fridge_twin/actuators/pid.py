@@ -38,6 +38,8 @@ SAW_PERIOD_RANGE = (3.0, 30.0)                 # minutes; slower swings are the 
 SAW_TREND_MIN = 61                             # slow trend taken out with a centred rolling median of this many minutes
 BAND_SPLIT_TORR = 50.0                         # set-point bands for the constants: below / at or above
 BAND_DIFF = 0.5                                # bands are split only if their medians differ by more than 50 %
+INSTAB_PCT = 5                                 # instabilities flag the top this-many percent of segments by amplitude
+NOSE_HIGH_PCT = 95.0                           # a flagged episode at or above this nose level does not match "nose level dropped"
 STEP_COLS = ["step_id", "t", "sp_from", "sp_to", "rise_min", "settle_min", "overshoot_pct", "saturated"]
 SAW_COLS = ["segment_id", "period_min", "amplitude_turns", "nose_pct_median"]
 
@@ -170,7 +172,34 @@ def instabilities(df: pd.DataFrame, segments: pd.DataFrame, min_conf: str = "med
     saw = sawtooth(df, segments, min_conf).dropna(subset=["amplitude_turns"])
     if len(saw) < MIN_EVENTS:
         return saw.iloc[0:0]
-    return saw[saw.amplitude_turns > saw.amplitude_turns.quantile(0.95)].reset_index(drop=True)
+    return saw[saw.amplitude_turns > saw.amplitude_turns.quantile(1 - INSTAB_PCT / 100)].reset_index(drop=True)
+
+
+def _range(lo: float, hi: float, fmt: str, unit: str) -> str:
+    """One value when lo == hi, else 'lo to hi'."""
+    return f"{lo:{fmt}}{unit}" if lo == hi else f"{lo:{fmt}} to {hi:{fmt}}{unit}"
+
+
+def nose_clause(inst: pd.DataFrame) -> str:
+    """What the flagged episodes say about the logs' 'unstable as the nose level dropped' (data-driven)."""
+    nose = inst.nose_pct_median.dropna()
+    if not len(inst):
+        return "No episode was flagged, so the data neither supports nor contradicts that description."
+    if not len(nose):
+        return "The nose level of the flagged episodes is unknown, so the data cannot be compared with that description."
+    where = f"nose level {_range(nose.min(), nose.max(), '.0f', ' %')}"
+    if nose.min() >= NOSE_HIGH_PCT:
+        return f"In L06+L07 the flagged episodes occurred at {where}, which does not match a falling nose."
+    return f"In L06+L07 the flagged episodes occurred at {where}, so some are consistent with a dropping nose level."
+
+
+def confirm_line(n_segments: int, inst: pd.DataFrame) -> str:
+    out = f"PID instability episodes (relative, top {INSTAB_PCT} % of {n_segments} segments): {len(inst)}"
+    if not len(inst):
+        return out
+    nose = inst.nose_pct_median.dropna()
+    nose_txt = f"nose level {_range(nose.min(), nose.max(), '.0f', ' %')}" if len(nose) else "nose level unknown"
+    return out + f", amplitude {_range(inst.amplitude_turns.min(), inst.amplitude_turns.max(), '.3f', ' turns')}, {nose_txt}"
 
 
 # --------------------------------------------------------------------------- constants
@@ -285,13 +314,11 @@ def pid_section(ctx: Context) -> Section:
         f"{sawn.amplitude_turns.median():.3f} turns (max {sawn.amplitude_turns.max():.3f})."
         if len(sawn) else "No pid segment is long enough for a sawtooth estimate.", "",
         f"Instability episodes (segments above the 95th percentile of oscillation amplitude, {len(inst)}):", "",
-        md_table(inst.round(3)),
-        "Instabilities are relative: they flag the top 5 % of segments by oscillation amplitude, whatever the amplitude "
-        "(a calm load still has its top 5 %), so read the amplitudes, not the count.", "",
+        md_table(inst.round(3)), "",
+        f"Instabilities are relative: they flag the top {INSTAB_PCT} % of segments by oscillation amplitude, whatever the amplitude "
+        f"(a calm load still has its top {INSTAB_PCT} %), so read the amplitudes, not the count.", "",
         "The logs describe the PID going unstable as the nose level dropped and being re-tuned repeatedly; the table "
-        "gives the nose level of each episode. A fitted PI controller with deadband and rate limit is a follow-up.", "",
+        f"gives the nose level of each episode. {nose_clause(inst)} A fitted PI controller with deadband and rate limit is a follow-up.", "",
         "### Constants", "", md_table(pd.DataFrame([vars(c) for c in const])[["name", "value", "unit", "n_events", "spread", "status"]].round(3))])
-    confirm = [f"PID instability episodes (relative, top 5 % of {len(sawn)} segments): {len(inst)}"
-               + (f", amplitude {inst.amplitude_turns.min():.3f} to {inst.amplitude_turns.max():.3f} turns, "
-                  f"nose level {inst.nose_pct_median.min():.0f} to {inst.nose_pct_median.max():.0f} %" if len(inst) else "")]
+    confirm = [confirm_line(len(sawn), inst)]
     return Section("PID: ideal tracker and its gap", body, const, confirm)
