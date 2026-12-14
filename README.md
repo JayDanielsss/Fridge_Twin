@@ -61,3 +61,37 @@ must-keeps first, then the rank in `fridge_twin/obs_select/priority.csv`, then t
 describes the redundancy; PC scores are never observations. Writes `selection.csv`
 (`channel, cluster_id, kept, reason, max_abs_corr_with, corr_value, top_pc_loading`), `loadings.csv`,
 `redundancy_checks.csv`, `scree.png`, `dendrogram.png`, `report.md` and `adr-0003-draft.md`.
+
+## Actuators (phase 1, issue #4)
+
+```bash
+.venv/bin/python -m fridge_twin.actuators                  # train data -> outputs/actuators/
+.venv/bin/python -m fridge_twin.actuators --out /tmp/act   # elsewhere (also --dataset, --labels, --data-root)
+```
+
+Measures what the fridge's actuators do, from train data only (L06 + L07 raw `cryo_control` days and
+`train.parquet`; L08 and `test.parquet` are never read): valve speeds and command delay, the interlocks
+(verdict `enabled` / `disabled` / `unknown` from the data), event lags and milestones, the GV-bypass PID as an
+ideal tracker (rise and settling time, valve limits; the sawtooth and the instability episodes are documented as a
+gap, not emulated), and separator priming (a procedure value where the data cannot identify a knee).
+
+Writes `constants.csv` (`name, value, unit, n_events, spread, method, status`; `status` is `measured`, `verdict`,
+`procedure_fallback`, `not_enough_data` or `default`, and nothing is `measured` below 3 events), `valve_moves.csv`,
+`closes.csv` (interlock evidence), `events.csv`, `lag_matrix.csv`, `milestones.csv`, `pid_steps.csv`,
+`pid_sawtooth.csv`, `priming.csv`, `plots/` and `report.md`. The report opens with a table of every constant and a
+"For Jay to confirm" list (interlock verdicts with their evidence, PID instability episodes, priming fallbacks).
+The environment (#5) reads `constants.csv` directly.
+
+## Files needed before running the environment
+
+The environment reads generated files, and `outputs/` is gitignored, so a fresh clone has none of them. Build them
+in this order, on a machine that has the source data (`../Data_Analaysis`):
+
+```bash
+.venv/bin/python -m fridge_twin.labels        # 1. outputs/labels/        (fills.csv, non_fills.csv, ...)
+.venv/bin/python -m fridge_twin.dataset       # 2. outputs/dataset/       (train.parquet, setpoint_segments.csv, ...)
+.venv/bin/python -m fridge_twin.obs_select    # 3. outputs/obs_select/    (selection.csv, ...)
+.venv/bin/python -m fridge_twin.actuators     # 4. outputs/actuators/     (constants.csv, ...)
+```
+
+Each step reads the one before it. How generated inputs reach a fresh clone without the 2024 data is open: see #25.

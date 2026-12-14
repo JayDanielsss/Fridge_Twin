@@ -220,3 +220,60 @@ def test_priming_section_reads_only_train_and_writes_outputs(tmp_path):
     fills = pd.read_csv(labels / "fills.csv")
     assert set(tab.fill_id) <= set(fills[fills["load"].isin(["L06", "L07"])].fill_id)     # no L08 fill
     assert {"prime_minutes_top_up", "prime_minutes_cold_fill"} <= {c.name for c in section.constants}
+
+
+# ------------------------------------------------------------------ the full run (#30)
+
+SPEC_ROWS = ["rv_speed_open", "rv_speed_close", "bv_speed_open", "bv_speed_close", "gvb_speed_max", "valve_cmd_delay",
+             "interlock_heatex_top_verdict", "interlock_heatex_top_default", "interlock_fill_timer_verdict",
+             "interlock_fill_timer_limit_min", "interlock_fill_timer_resets_on_command", "interlock_fill_timer_default",
+             "interlock_trip_position_turns", "pid_rise_time_min", "pid_settling_time_min", "gvb_min_turns", "gvb_max_turns",
+             "prime_minutes_top_up", "prime_minutes_cold_fill", "obs_history_min"]
+FILES = ["constants.csv", "valve_moves.csv", "closes.csv", "events.csv", "lag_matrix.csv", "milestones.csv",
+         "pid_steps.csv", "priming.csv", "report.md"]
+
+
+@pytest.fixture(scope="module")
+def full_run(tmp_path_factory):
+    from fridge_twin.actuators.__main__ import main
+    out = tmp_path_factory.mktemp("full")
+    opened, real_csv, real_pq = [], pd.read_csv, pd.read_parquet
+    mp = pytest.MonkeyPatch()
+    mp.setattr(pd, "read_csv", lambda p, *a, **k: (opened.append(str(p)), real_csv(p, *a, **k))[1])
+    mp.setattr(pd, "read_parquet", lambda p, *a, **k: (opened.append(str(p)), real_pq(p, *a, **k))[1])
+    try:
+        assert main(["--out", str(out)]) == 0
+    finally:
+        mp.undo()
+    return out, opened
+
+
+def test_cli_writes_every_output(full_run):
+    out, _ = full_run
+    for f in FILES:
+        assert (out / f).stat().st_size > 0, f
+    assert list((out / "plots").glob("*.png"))
+
+
+def test_cli_reads_only_train(full_run):
+    _, opened = full_run
+    assert not any(p.endswith("test.parquet") for p in opened)
+    days = {p.split("/")[-2] for p in opened if "cryo_control" in p}
+    assert days and min(days) >= "2024-06-05" and max(days) <= "2024-06-21"                  # L06 and L07 days only
+
+
+def test_constants_have_every_spec_row_and_no_thin_measurement(full_run):
+    out, _ = full_run
+    c = pd.read_csv(out / "constants.csv")
+    assert list(c.columns) == ["name", "value", "unit", "n_events", "spread", "method", "status"]
+    assert set(SPEC_ROWS) <= set(c.name)                                   # extra rows (gvb_speed_median, ...) are allowed
+    assert c.name.is_unique
+    assert not ((c.status == "measured") & (c.n_events < 3)).any()
+
+
+def test_priming_outcomes_and_report_summary(full_run):
+    out, _ = full_run
+    assert set(pd.read_csv(out / "priming.csv").outcome) <= {"filled", "not_reached"}
+    text = (out / "report.md").read_text()
+    assert text.index("## Summary") < text.index("For Jay to confirm")
+    assert "interlock_fill_timer_verdict" in text.split("For Jay to confirm")[1].split("\n## ")[0]

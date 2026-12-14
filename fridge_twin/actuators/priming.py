@@ -156,9 +156,11 @@ def _verdicts(fit: pd.DataFrame, ktab: pd.DataFrame) -> list[str]:
         name = r.type.replace("_", "-").capitalize()
         n = int((fit["type"] == r.type).sum())
         med = fit[fit["type"] == r.type].precool_min.median()
-        if r.accepted:
+        if n == 0:
+            out.append(f"{name}: no fills; the constant is the procedure value ({FALLBACK_MIN[r.type]:g} min).")
+        elif r.accepted:
             out.append(f"{name}: a knee at {r.knee_min:.0f} min of precool (slope after {r.slope_after:.2f}); the constant is measured.")
-        elif n and med >= DAYS_MIN:
+        elif med >= DAYS_MIN:
             out.append(f"{name} precool runs for days in hold (median {med:.0f} min over {n} fills), so 2024 data cannot identify "
                        f"a {r.type.replace('_', '-')} priming knee; the constant is the procedure value ({FALLBACK_MIN[r.type]:g} min).")
         else:
@@ -211,7 +213,7 @@ def priming_section(ctx: Context) -> Section:
         "has precool 0 and is the unprimed reference, the left side of the knee; \"20 slm only\" excludes priming "
         "above 20 slm, so fills at 25 / 30 / 40 slm are counts only. Otherwise the procedure value stands "
         "(30 min top-up, 105 min cold fill; the procedure says 90-120 min).", "",
-        "### Knee per fill type", "", md_table(ktab.round(2)), *_verdicts(fit, ktab),
+        "### Knee per fill type", "", md_table(ktab.round(2)), "", *_verdicts(fit, ktab),
         "![priming](plots/priming.png)", "",
         "### Outcome", "",
         "`filled`: the labels say the fill reached a target (`reached_target` is Heat-Ex Bottom, Heat-Ex Top or nose 100 %); "

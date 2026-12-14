@@ -1052,3 +1052,51 @@ def test_section_does_not_claim_days_when_precool_is_short(tmp_path):
     out.mkdir()
     s = priming.priming_section(Context(root=tmp_path, dataset=ds, labels=lb, out=out, windows=[]))
     assert "runs for days" not in s.body
+
+
+# ------------------------------------------------------------------ report close-out (#30)
+
+def test_priming_verdict_sentences_do_not_touch_a_table(tmp_path):
+    from fridge_twin.actuators import Context, priming
+    ds, lb = prime_section_inputs(tmp_path, 12)
+    out = tmp_path / "out"
+    out.mkdir()
+    lines = priming.priming_section(Context(root=tmp_path, dataset=ds, labels=lb, out=out, windows=[])).body.splitlines()
+    for a, b in zip(lines, lines[1:]):
+        assert not (a.startswith("|") and b.strip() and not b.startswith("|")), f"{b!r} follows a table row"
+
+
+def test_priming_type_without_fills_says_no_fills():
+    from fridge_twin.actuators import priming
+    fit = pd.DataFrame({"type": ["top_up"], "precool_min": [10.0]})
+    ktab = pd.DataFrame([dict(type="cold_fill", accepted=False, knee_min=np.nan, slope_after=np.nan)])
+    text = " ".join(priming._verdicts(fit, ktab))
+    assert "no fills" in text and "nan" not in text
+
+
+def test_pid_report_says_instabilities_are_relative(tmp_path):
+    from fridge_twin.actuators import Context, pid
+    df, seg = saw_frame([0.01] * 19 + [0.1])
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    df.to_parquet(ds / "train.parquet")
+    seg.to_csv(ds / "setpoint_segments.csv", index=False)
+    s = pid.pid_section(Context(root=tmp_path, dataset=ds, labels=tmp_path, out=tmp_path, windows=[]))
+    assert "relative" in s.body and "top 5 %" in s.body and "whatever the amplitude" in s.body
+
+
+def test_report_starts_with_a_constants_summary_and_a_confirm_list(tmp_path):
+    from fridge_twin.actuators import Context, Section
+    from fridge_twin.actuators.constants import Constant
+    from fridge_twin.actuators.report import write_outputs
+    consts = [Constant("rv_speed_open", 0.08, "turn/s", 98, 0.002, "m", "measured"),
+              Constant("interlock_fill_timer_verdict", "disabled", "", 58, np.nan, "58 openings stayed open", "verdict"),
+              Constant("prime_minutes_top_up", 30.0, "min", 13, np.nan, "no clean knee", "procedure_fallback")]
+    ctx = Context(root=tmp_path, dataset=tmp_path, labels=tmp_path, out=tmp_path, windows=[])
+    write_outputs(ctx, [Section("A", "body A", consts[:2], confirm=["PID: 2 instability episodes"]), Section("B", "body B", consts[2:])], [])
+    text = (tmp_path / "report.md").read_text()
+    summary, rest = text.split("## A", 1)
+    assert "| name | value | unit | n | status |" in summary and "rv_speed_open" in summary
+    assert "For Jay to confirm" in summary and "interlock_fill_timer_verdict" in summary and "58 openings stayed open" in summary
+    assert "PID: 2 instability episodes" in summary
+    assert "prime_minutes_top_up" in summary and "procedure value" in summary

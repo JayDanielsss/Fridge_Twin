@@ -16,6 +16,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
@@ -220,7 +221,10 @@ def plot_steps(df: pd.DataFrame, segments: pd.DataFrame, steps: pd.DataFrame, pa
     ok = steps.dropna(subset=["rise_min"])
     b.scatter(ok.sp_to, ok.rise_min, label="rise 10-90 %", color="#2c7fb8")
     b.scatter(steps.sp_to, steps.settle_min, label="settling", color="#e08214", marker="s")
-    b.set(xscale="log", xlabel="new set point (Torr)", ylabel="minutes", title="Timing by set point")
+    if len(steps):
+        b.set_xscale("log")
+        b.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    b.set(xlabel="new set point (Torr)", ylabel="minutes", title="Timing by set point")
     b.legend()
     fig.tight_layout()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -257,7 +261,7 @@ def pid_section(ctx: Context) -> Section:
 
     timed = steps.dropna(subset=["rise_min", "settle_min"])
     free = steps[~steps.saturated.astype(bool)]
-    shown = steps.assign(t=steps.t.dt.strftime("%Y-%m-%d %H:%M")).round(1)
+    shown = steps.assign(t=pd.to_datetime(steps.t, utc=True).dt.tz_convert(CENTRAL).dt.strftime("%Y-%m-%d %H:%M")).round(1)
     sawn = saw.dropna(subset=["amplitude_turns"])
     body = "\n".join([
         f"Train data only (L06 + L07). The environment's PID is an ideal tracker: pressure moves to the set point with the "
@@ -282,7 +286,12 @@ def pid_section(ctx: Context) -> Section:
         if len(sawn) else "No pid segment is long enough for a sawtooth estimate.", "",
         f"Instability episodes (segments above the 95th percentile of oscillation amplitude, {len(inst)}):", "",
         md_table(inst.round(3)),
+        "Instabilities are relative: they flag the top 5 % of segments by oscillation amplitude, whatever the amplitude "
+        "(a calm load still has its top 5 %), so read the amplitudes, not the count.", "",
         "The logs describe the PID going unstable as the nose level dropped and being re-tuned repeatedly; the table "
         "gives the nose level of each episode. A fitted PI controller with deadband and rate limit is a follow-up.", "",
         "### Constants", "", md_table(pd.DataFrame([vars(c) for c in const])[["name", "value", "unit", "n_events", "spread", "status"]].round(3))])
-    return Section("PID: ideal tracker and its gap", body, const)
+    confirm = [f"PID instability episodes (relative, top 5 % of {len(sawn)} segments): {len(inst)}"
+               + (f", amplitude {inst.amplitude_turns.min():.3f} to {inst.amplitude_turns.max():.3f} turns, "
+                  f"nose level {inst.nose_pct_median.min():.0f} to {inst.nose_pct_median.max():.0f} %" if len(inst) else "")]
+    return Section("PID: ideal tracker and its gap", body, const, confirm)

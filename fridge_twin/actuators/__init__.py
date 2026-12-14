@@ -47,3 +47,4 @@ class Section:
     title: str
     body: str                                   # Markdown below the title
     constants: list[Constant] = field(default_factory=list)
+    confirm: list[str] = field(default_factory=list)   # one-line items for the maintainer to confirm (report summary)

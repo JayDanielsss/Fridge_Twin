@@ -21,7 +21,7 @@ from .speeds import valve_speed_section
 
 REPO = Path(__file__).resolve().parents[2]
 
-# Each step is `step(ctx) -> report.Section`. Later modules add theirs here.
+# Each step is `step(ctx) -> Section` (`Section` lives in the package `__init__`). Later modules add theirs here.
 STEPS = [valve_speed_section, interlock_section, lag_section, pid_section, priming_section]
 
 
