@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from DPCA.core import Scaler, fit_model, lagged, prepare, spe
+from DPCA.core import fit_matrix, fit_model, prepare, spe
 
 
 def _eigs(X: np.ndarray) -> np.ndarray:
@@ -36,11 +36,7 @@ def parallel_analysis(Z: np.ndarray, n_perm: int = 20, q: float = 0.95, seed: in
 
 def _masked_lagged(df: pd.DataFrame, cols: list[str], segments: pd.Series, mask: pd.Series,
                    l: int) -> pd.DataFrame:
-    """Z-scored (scaler fitted on masked minutes) lagged matrix whose windows lie fully in the mask."""
-    mask = mask.reindex(df.index, fill_value=False).astype(bool)
-    scaler = Scaler.fit(df.loc[mask, cols])
-    Z = scaler.transform(df[cols]).where(mask, np.nan)
-    return lagged(Z, cols, l, segments)
+    return fit_matrix(df, cols, l, segments, mask)[1]
 
 
 @dataclass

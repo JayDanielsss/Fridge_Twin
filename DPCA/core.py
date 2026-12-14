@@ -77,13 +77,20 @@ class DPCAModel:
     center: np.ndarray    # (p,) column means of the lagged fit matrix, so fit-row scores average 0
 
 
-def fit_model(df: pd.DataFrame, cols: list[str], L: int, k: int, segments: pd.Series,
-              mask: pd.Series) -> DPCAModel:
-    """Scaler on masked minutes; PCA (SVD) on lagged rows whose whole window is masked."""
+def fit_matrix(df: pd.DataFrame, cols: list[str], L: int, segments: pd.Series,
+               mask: pd.Series) -> tuple[Scaler, pd.DataFrame]:
+    """Scaler fitted on masked minutes and the lagged z-scored matrix whose windows lie fully in the mask."""
     mask = mask.reindex(df.index, fill_value=False).astype(bool)
     scaler = Scaler.fit(df.loc[mask, cols])
     Z = scaler.transform(df[cols]).where(mask, np.nan)
-    Xf = lagged(Z, cols, L, segments).to_numpy()
+    return scaler, lagged(Z, cols, L, segments)
+
+
+def fit_model(df: pd.DataFrame, cols: list[str], L: int, k: int, segments: pd.Series,
+              mask: pd.Series) -> DPCAModel:
+    """Scaler on masked minutes; PCA (SVD) on lagged rows whose whole window is masked."""
+    scaler, lag = fit_matrix(df, cols, L, segments, mask)
+    Xf = lag.to_numpy()
     p = len(cols) * (L + 1)
     if len(Xf) <= p:
         raise ValueError(f"{len(Xf)} fit rows for {p} lagged columns")
