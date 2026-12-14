@@ -101,7 +101,7 @@ def knee(precool_df: pd.DataFrame) -> dict:
 def priming_constants(precool_df: pd.DataFrame) -> list[Constant]:
     """`prime_minutes_<type>` per fill type from the fills with set point <= 20 slm at t_open - 1 min. Fills below 20 slm
     have precool 0 and are the unprimed reference of the fit; only priming above 20 slm (25 / 30 / 40) is left out: `measured` at the knee if accepted, else the procedure value with `procedure_fallback`.
-    Plus `prime_fills_<n>_slm` counts, always `not_enough_data`."""
+    The fills opened at 25 / 30 / 40 slm are counted in the report only (not constants)."""
     fit = precool_df[precool_df.sep_slm <= PRIME_SLM]
     rows = []
     for t in TYPES:
@@ -114,10 +114,6 @@ def priming_constants(precool_df: pd.DataFrame) -> list[Constant]:
         else:
             rows.append(Constant(f"prime_minutes_{t}", FALLBACK_MIN[t], "min", n_fit, np.nan,
                                  f"no clean knee in {n_fit} fills with a measured dead time ({t}); procedure value", "procedure_fallback"))
-    for slm in COUNT_SLM:
-        n = int((precool_df.sep_slm == slm).sum())
-        rows.append(Constant(f"prime_fills_{slm}_slm", float(n), "fills", n, np.nan,
-                             f"fills opened with the separator at {slm} slm (count only)", "not_enough_data"))
     return rows
 
 
@@ -220,5 +216,7 @@ def priming_section(ctx: Context) -> Section:
         "`not_reached`: `reached_target` is `none`. A fill stall is labelled as a non-fill and flash to gas is not labelled "
         "at all, so neither is derived per fill here.", "", md_table(counts),
         "### Separator set point at the opening", "", md_table(sep),
+        "Priming above 20 slm is counted here and in `priming.csv` only, not in constants.csv: "
+        + ", ".join(f"{int((tab.sep_slm == slm).sum())} fills at {slm} slm" for slm in COUNT_SLM) + ".", "",
         "### Constants", "", md_table(cdf.round(3))])
     return Section("Separator priming", body, const)

@@ -184,7 +184,7 @@ def test_gvb_speed_not_enough_data_after_the_filter():
 # ------------------------------------------------------------------ constants.csv
 
 def test_constants_status_validated(tmp_path):
-    ok = Constant("rv_speed_open", 0.08, "turn/s", 5, 0.01, "median of moves", "measured")
+    ok = Constant("rv_speed_open", 0.08, "turns/s", 5, 0.01, "median of moves", "measured")
     write_constants([ok], tmp_path / "c.csv")
     back = pd.read_csv(tmp_path / "c.csv")
     assert list(back.columns) == COLUMNS == ["name", "value", "unit", "n_events", "spread", "method", "status"]
@@ -192,6 +192,79 @@ def test_constants_status_validated(tmp_path):
     with pytest.raises(ValueError, match="status"):
         write_constants([Constant("x", 1.0, "s", 1, 0.0, "m", "guess")], tmp_path / "bad.csv")
     assert not (tmp_path / "bad.csv").exists()
+
+
+def _write_read(tmp_path, rows):
+    from fridge_twin.actuators.constants import read_constants
+    write_constants(rows, tmp_path / "c.csv")
+    return read_constants(tmp_path / "c.csv")
+
+
+def test_read_constants_round_trip_types(tmp_path):
+    nan = float("nan")
+    got = _write_read(tmp_path, [
+        Constant("rv_speed_open", 0.08, "turns/s", 5, 0.01, "m", "measured"),
+        Constant("prime_minutes_top_up", 30.0, "min", 13, nan, "m", "procedure_fallback"),
+        Constant("pid_settling_time_min", nan, "min", 1, nan, "m", "not_enough_data"),
+        Constant("interlock_fill_timer_verdict", "disabled", "", 58, nan, "m", "verdict"),
+        Constant("interlock_fill_timer_resets_on_command", "no", "", 4, nan, "m", "verdict"),
+        Constant("interlock_fill_timer_default", "off", "", 58, nan, "m", "default")])
+    assert got == {"rv_speed_open": 0.08, "prime_minutes_top_up": 30.0, "pid_settling_time_min": None,
+                   "interlock_fill_timer_verdict": "disabled", "interlock_fill_timer_resets_on_command": "no",
+                   "interlock_fill_timer_default": "off"}
+    assert isinstance(got["rv_speed_open"], float) and got["pid_settling_time_min"] is None
+
+
+def test_constant_rejects_values_outside_the_contract():
+    nan = float("nan")
+    bad = [lambda: Constant("a", "maybe", "", 1, nan, "m", "verdict"),
+           lambda: Constant("a", "yes", "", 1, nan, "m", "default"),
+           lambda: Constant("a", "on", "", 1, nan, "m", "verdict"),
+           lambda: Constant("a", 0.5, "", 1, nan, "m", "default"),
+           lambda: Constant("a", nan, "s", 4, nan, "m", "measured"),
+           lambda: Constant("a", "enabled", "s", 4, nan, "m", "measured"),
+           lambda: Constant("a", 3.0, "min", 1, nan, "m", "not_enough_data"),
+           lambda: Constant("a", "unknown", "", 1, nan, "m", "not_enough_data"),
+           lambda: Constant("a", 0.1, "turn/s", 4, nan, "m", "measured"),
+           lambda: Constant("a", 0.1, "fills", 4, nan, "m", "measured")]
+    for make in bad:
+        with pytest.raises(ValueError):
+            make()
+    for word in ("enabled", "disabled", "unknown", "yes", "no"):
+        Constant("a", word, "", 1, nan, "m", "verdict")
+    for word in ("on", "off"):
+        Constant("a", word, "", 1, nan, "m", "default")
+
+
+def test_not_enough_data_writes_a_blank_value(tmp_path):
+    write_constants([Constant("x", None, "min", 0, float("nan"), "m", "not_enough_data")], tmp_path / "c.csv")
+    assert (tmp_path / "c.csv").read_text().splitlines()[1].startswith("x,,min,0,")
+
+
+def test_read_constants_rejects_a_hand_edited_file(tmp_path):
+    from fridge_twin.actuators.constants import read_constants
+    p = tmp_path / "c.csv"
+    p.write_text("name,value,unit,n_events,spread,method,status\nx,maybe,,3,,m,verdict\n")
+    with pytest.raises(ValueError):
+        read_constants(p)
+    p.write_text("name,value,unit,n_events,spread,method,status\nx,1,s,3,,m,measured\nx,2,s,3,,m,measured\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        read_constants(p)
+
+
+def test_interlock_rows_follow_the_contract(tmp_path):
+    from fridge_twin.actuators import interlocks
+    nan = float("nan")
+    closes_ = pd.DataFrame({"close_id": ["C1"], "position_after": [0.0]})
+    off = interlocks.interlock_constants(dict(verdict="disabled", limit_min=nan, resets_on_command=None, n=58, spread_min=nan, member_ids=[], evidence="e"),
+                                         dict(verdict="unknown", n=3, member_ids=[], evidence="e"), closes_)
+    got = _write_read(tmp_path, off)
+    assert got["interlock_fill_timer_limit_min"] is None and got["interlock_fill_timer_resets_on_command"] is None
+    assert got["interlock_trip_position_turns"] is None and got["interlock_fill_timer_default"] == "off"
+    on = interlocks.interlock_constants(dict(verdict="enabled", limit_min=4.0, resets_on_command=None, n=5, spread_min=0.2, member_ids=[], evidence="e"),
+                                        dict(verdict="enabled", n=3, member_ids=[], evidence="e"), closes_)
+    got = _write_read(tmp_path, on)
+    assert got["interlock_fill_timer_limit_min"] == 4.0 and got["interlock_fill_timer_resets_on_command"] == "unknown"
 
 
 # ------------------------------------------------------------------ train only
@@ -553,9 +626,9 @@ def test_defaults_rule(timer, heatex):
 
 
 def test_constants_csv_stays_readable(tmp_path):
-    t = dict(verdict="enabled", limit_min=10.2, resets_on_command=True, n=5, spread_min=0.4, evidence="e", member_ids=["C000", "C001"])
+    t = dict(verdict="enabled", limit_min=10.2, resets_on_command=True, n=5, spread_min=0.4, evidence="e", member_ids=["C000", "C001", "C002"])
     h = dict(verdict="unknown", n=0, evidence="e", member_ids=[])
-    write_constants(il.interlock_constants(t, h, make_closes([10.0, 10.1], pos=0.5)), tmp_path / "c.csv")
+    write_constants(il.interlock_constants(t, h, make_closes([10.0, 10.1, 10.2], pos=0.5)), tmp_path / "c.csv")
     c = pd.read_csv(tmp_path / "c.csv", keep_default_na=False).set_index("name")
     assert c.loc["interlock_fill_timer_verdict", "value"] == "enabled"
     assert c.loc["interlock_fill_timer_resets_on_command", "value"] == "yes"
@@ -1026,13 +1099,11 @@ def test_already_wet_fills_stay_out_of_the_fit():
         priming.knee(pd.concat([d, wet]))["n_after"] == len(d)
 
 
-def test_sparse_setpoints_not_enough_data():
+def test_sparse_setpoints_are_not_constants():
     from fridge_twin.actuators import priming
     d = pd.concat([knee_frame(), knee_frame().iloc[:2].assign(sep_slm=30.0), knee_frame().iloc[:1].assign(sep_slm=40.0)])
     rows = {c.name: c for c in priming.priming_constants(d)}
-    for slm, n in ((25, 0), (30, 2), (40, 1)):
-        c = rows[f"prime_fills_{slm}_slm"]
-        assert c.status == "not_enough_data" and c.value == n and c.n_events == n
+    assert not any(n.startswith("prime_fills") for n in rows)                  # counts live in priming.csv and the report
     assert rows["prime_minutes_top_up"].status == "measured"                   # the 30/40 slm fills stay out of the 20 slm fit
 
 
@@ -1128,7 +1199,7 @@ def test_report_starts_with_a_constants_summary_and_a_confirm_list(tmp_path):
     from fridge_twin.actuators import Context, Section
     from fridge_twin.actuators.constants import Constant
     from fridge_twin.actuators.report import write_outputs
-    consts = [Constant("rv_speed_open", 0.08, "turn/s", 98, 0.002, "m", "measured"),
+    consts = [Constant("rv_speed_open", 0.08, "turns/s", 98, 0.002, "m", "measured"),
               Constant("interlock_fill_timer_verdict", "disabled", "", 58, np.nan, "58 openings stayed open", "verdict"),
               Constant("prime_minutes_top_up", 30.0, "min", 13, np.nan, "no clean knee", "procedure_fallback")]
     ctx = Context(root=tmp_path, dataset=tmp_path, labels=tmp_path, out=tmp_path, windows=[])

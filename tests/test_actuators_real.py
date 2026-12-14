@@ -269,6 +269,14 @@ def test_constants_have_every_spec_row_and_no_thin_measurement(full_run):
     assert set(SPEC_ROWS) <= set(c.name)                                   # extra rows (gvb_speed_median, ...) are allowed
     assert c.name.is_unique
     assert not ((c.status == "measured") & (c.n_events < 3)).any()
+    assert not c.name.str.startswith("prime_fills").any()                  # counts are report-only
+    assert set(c.unit.fillna("")) <= {"", "turns", "turns/s", "s", "min"}
+    from fridge_twin.actuators.constants import read_constants
+    got = read_constants(out / "constants.csv")                            # a validating reader: types follow the status
+    assert set(got) == set(c.name)
+    for r in c.itertuples():
+        want = {"measured": float, "procedure_fallback": float, "not_enough_data": type(None), "verdict": str, "default": str}[r.status]
+        assert isinstance(got[r.name], want), r.name
 
 
 def test_priming_outcomes_and_report_summary(full_run):

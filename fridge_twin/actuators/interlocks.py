@@ -284,6 +284,7 @@ def interlock_constants(timer: dict, heatex: dict, closes: pd.DataFrame) -> list
     members = (set(timer["member_ids"]) if on else set()) | (set(heatex["member_ids"]) if heatex["verdict"] == "enabled" else set())
     pos = closes.loc[closes.close_id.isin(members), "position_after"]
     resets = {True: "yes", False: "no", None: "unknown"}[timer["resets_on_command"]]
+    pos_ok = len(pos) >= MIN_EVENTS
     return [
         Constant("interlock_heatex_top_verdict", heatex["verdict"], "", heatex["n"], nan, heatex["evidence"], "verdict"),
         Constant("interlock_heatex_top_default", "off" if heatex["verdict"] == "disabled" else "on", "", heatex["n"], nan,
@@ -292,15 +293,16 @@ def interlock_constants(timer: dict, heatex: dict, closes: pd.DataFrame) -> list
         Constant("interlock_fill_timer_limit_min", timer["limit_min"] if on else nan, "min", timer["n"] if on else 0,
                  timer["spread_min"] if on else nan, "median elapsed time of the clustered unlogged closes",
                  "measured" if on else "not_enough_data"),
-        Constant("interlock_fill_timer_resets_on_command", resets if on else "unknown", "", timer["n"] if on else 0, nan,
-                 "which clock clusters: yes = time since the last command, no = time since opening, unknown = cannot tell",
+        Constant("interlock_fill_timer_resets_on_command", resets if on else nan, "", timer["n"] if on else 0, nan,
+                 "which clock clusters: yes = time since the last command, no = time since opening, unknown = the data cannot tell"
+                 if on else "no enabled timer, so no clock to classify",
                  "verdict" if on else "not_enough_data"),
         Constant("interlock_fill_timer_default", "on" if on else "off", "", timer["n"], nan,
                  "on at the measured limit only if the verdict is enabled", "default"),
-        Constant("interlock_trip_position_turns", float(pos.median()) if len(pos) else nan, "turn", len(pos),
-                 float(pos.quantile(0.75) - pos.quantile(0.25)) if len(pos) else nan,
+        Constant("interlock_trip_position_turns", float(pos.median()) if pos_ok else nan, "turns", len(pos),
+                 float(pos.quantile(0.75) - pos.quantile(0.25)) if pos_ok else nan,
                  "median position after the closes attributed to an interlock",
-                 "measured" if len(pos) >= MIN_EVENTS else "not_enough_data"),
+                 "measured" if pos_ok else "not_enough_data"),
     ]
 
 

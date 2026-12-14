@@ -80,7 +80,24 @@ Writes `constants.csv` (`name, value, unit, n_events, spread, method, status`; `
 `closes.csv` (interlock evidence), `events.csv`, `lag_matrix.csv`, `milestones.csv`, `pid_steps.csv`,
 `pid_sawtooth.csv`, `priming.csv`, `plots/` and `report.md`. The report opens with a table of every constant and a
 "For Jay to confirm" list (interlock verdicts with their evidence, PID instability episodes, priming fallbacks).
-The environment (#5) reads `constants.csv` directly.
+The environment (#5) reads `constants.csv` with `fridge_twin.actuators.constants.read_constants(path)`.
+
+### constants.csv contract
+
+`read_constants` returns `{name: value}`; the type of the value follows the `status`:
+
+| status | value | read back as |
+|---|---|---|
+| `measured` | a finite number | `float` |
+| `procedure_fallback` | the procedure value, a finite number | `float` |
+| `not_enough_data` | blank, always | `None` |
+| `verdict` | `enabled` / `disabled` / `unknown`; for `interlock_fill_timer_resets_on_command` `yes` / `no` / `unknown` | `str` |
+| `default` | `on` / `off` | `str` |
+
+Units are `turns`, `turns/s`, `s`, `min`, or blank for words. `n_events` is what the number was measured from and
+differs per row (moves, GV-bypass runs, fills, closes, steps, segments); `fridge_twin/actuators/constants.py` lists it
+row by row. `Constant` rejects anything outside these sets, so a file that loads is a file that follows the contract.
+`prime_fills_*` counts are not constants; they are in the report and `priming.csv`.
 
 ## Files needed before running the environment
 
