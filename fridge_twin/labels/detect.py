@@ -7,12 +7,13 @@ Input frame (tz-aware 1-minute index, every minute present):
     sep_flow        separator return flow (slm)
     p_fridge, p100  fridge pressure, Fridge/1000 and Fridge/100 (Torr), for the bath temperature; p100 optional
     pump            pump-stack state (backing / boosters / off / no data), optional
+    microwaves      microwaves on (bool, from the splitter temperature), optional
 
 Rules (thresholds in `Params`):
 1. A minute is **open** when max(run, bypass) > `open_turns`.
 2. **Boil-off cooling**: valve >= `boiloff_valve_turns` with the separator below `boiloff_sep_slm`,
    sustained for `boiloff_min_minutes` (gaps up to `boiloff_merge_gap_min` bridged). A mode, not a fill.
-3. With the boosters on (production), only openings >= `production_fill_turns` are fill candidates;
+3. In production (boosters on, or microwaves on: `microwaves.in_production`), only openings >= `production_fill_turns` are fill candidates;
    the rest is the continuous production feed.
 4. Each remaining open run (gaps up to `merge_gap_min` bridged) is a candidate. It is a **fill** if
    liquid arrived: the nose rose by `arrival_nose_rise` %, or Heat-Ex Bottom rose by
@@ -51,6 +52,7 @@ import numpy as np
 import pandas as pd
 
 from ..util import MIN, runs  # noqa: F401  (runs re-exported for callers of detect)
+from .microwaves import in_production
 from .wet import bath_t, hx_bot_threshold
 
 
@@ -148,7 +150,7 @@ def detect(f: pd.DataFrame, p: Params = Params()) -> Detection:
     f["hx_bot_wet_margin"] = f["hx_bot"] - hx_bot_threshold(bath_t(f), p.wet_ohm)
     valve = pd.concat([f["rv"].clip(lower=0), f["bv"].clip(lower=0)], axis=1).max(axis=1).fillna(0.0)
     nose = valid_nose(f, p)
-    production = f["pump"].eq("boosters")
+    production = in_production(f["pump"], f.get("microwaves"))
 
     # boil-off cooling
     bo_raw = (valve >= p.boiloff_valve_turns) & (f["sep_flow"] < p.boiloff_sep_slm)
@@ -288,7 +290,7 @@ def _describe(f: pd.DataFrame, nose: pd.Series, a, b, p: Params) -> dict:
     ftype = "cold_fill" if dry_start else "top_up"
     target = ("heatex_top" if ht_wet else "heatex_bottom" if hb_wet else
               "nose_100" if (pd.notna(n1) and n1 >= p.full_nose_pct) else "none")
-    in_prod = f["pump"].loc[a:b].eq("boosters").mean() > 0.5
+    in_prod = in_production(f["pump"], f.get("microwaves")).loc[a:b].mean() > 0.5
     if in_prod:
         flags.append("production_mode")
     if dur < p.short_fill_min:

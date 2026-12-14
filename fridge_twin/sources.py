@@ -63,6 +63,15 @@ def _months(start: pd.Timestamp, end: pd.Timestamp) -> list[str]:
                                                          freq="M")]
 
 
+# microwave on/off signal (labels.microwaves); store sub-folder "pol"
+SPLITTER_CHANNEL = "pol/Splitter Temperature"
+
+
+def splitter_temp(root: Path, start, end) -> pd.Series:
+    """1-minute microwave splitter temperature (C); all NaN where the pol store has no data."""
+    return minute_frame(root, start, end, {SPLITTER_CHANNEL: "splitter"}, kind="pol", missing_ok=True)["splitter"]
+
+
 def minute_frame(root: Path, start, end, channels: dict[str, str] = FILL_CHANNELS, kind: str = "cryo",
                  missing_ok: bool = False) -> pd.DataFrame:
     """Wide 1-minute frame (Central index, every minute present; gaps are NaN).

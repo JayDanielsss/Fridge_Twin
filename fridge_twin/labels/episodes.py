@@ -1,7 +1,7 @@
 """Cut training episodes from the hold-mode / boil-off-cooling time inside each target load.
 
 Excluded (each listed with its reason, clipped to the load):
-    production       boosters on (production mode; phase 2), except during boil-off cooling and the fill
+    production       boosters on or microwaves on (production mode; phase 2), except during boil-off cooling and the fill
                      straight after it (boil-off beats production, as in `lbl__mode`)
     pump_stack_off   pump stack off (e.g. the LCW shutdowns Jun 18 and Jun 20)
     no_pump_data     pump-stack state unknown
@@ -35,6 +35,7 @@ import pandas as pd
 
 from ..util import CENTRAL, MIN, runs
 from .detect import bridge
+from .microwaves import in_production
 QUENCHES_CSV = Path(__file__).with_name("quenches.csv")
 EPISODE_COLUMNS = ["episode_id", "load", "start", "end", "duration_h", "episode_type", "n_fills", "fill_ids",
                    "boiloff_ids", "over_max_reason"]
@@ -117,7 +118,7 @@ def _reason_masks(f: pd.DataFrame, load_start, load_end, quenches: pd.DataFrame,
     pump = f["pump"].fillna("no data")
     bo = boiloff_minutes.reindex(f.index, fill_value=False) if boiloff_minutes is not None else False
     masks = {
-        "production": ((pump == "boosters") & ~bo, "boosters on"),
+        "production": (in_production(pump, f.get("microwaves")) & ~bo, "boosters on or microwaves on"),
         "pump_stack_off": (pump == "off", "pump stack off"),
         "no_pump_data": (pump == "no data", "pump-stack state unknown"),
         "atm_window": (f["p_fridge"] >= p.atm_torr, f"Fridge/1000 >= {p.atm_torr:.0f} Torr"),
