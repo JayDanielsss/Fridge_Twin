@@ -741,3 +741,166 @@ def test_history_rounds_up_to_5():
     none = mat([(10, 5)] * 5).assign(status="no response")
     c = lags.history_constant(none, obs)
     assert c.status == "not_enough_data" and np.isnan(c.value)
+
+
+# ------------------------------------------------------------------ GV-bypass PID as an ideal tracker (#28)
+
+SEG_COLS = ["load", "segment_id", "start", "end", "mode", "p_setpoint_torr", "temp_setpoint_k", "confidence",
+            "n_minutes", "resid_spread_torr"]
+
+
+def pid_segments(rows):
+    """rows: (load, first minute, last minute, mode, set point, confidence) on minute_index(); the segments table."""
+    idx = minute_index(2000)
+    out = []
+    for k, (load, a, b, mode, sp, conf) in enumerate(rows):
+        out.append(dict(load=load, segment_id=f"S{k:03d}", start=idx[a], end=idx[b], mode=mode, p_setpoint_torr=sp,
+                        temp_setpoint_k=1.2, confidence=conf, n_minutes=b - a + 1, resid_spread_torr=1.0))
+    return pd.DataFrame(out, columns=SEG_COLS)
+
+
+def pid_frame(pressure, valve, nose=70.0):
+    n = len(pressure)
+    p = pd.Series(np.asarray(pressure, float), index=minute_index(n))
+    return pd.DataFrame({"act__gvb_pos_turns": np.asarray(valve, float), "obs__fridge_1000_torr": p,
+                         "obs__fridge_100_torr": p, "obs__nose_lhe_pct": nose}, index=p.index)
+
+
+def step_response(n=400, t0=60, tau=10.0, lo=10.0, hi=100.0):
+    m = np.arange(n) - t0
+    return np.where(m < 0, lo, lo + (hi - lo) * (1 - np.exp(-np.clip(m, 0, None) / tau)))
+
+
+def one_step(conf="high", valve=None, load="L06"):
+    valve = np.full(400, 0.1) if valve is None else valve
+    valve[380:386] = 0.28                                                      # the observed maximum, far from the step
+    df = pid_frame(step_response(), valve)
+    seg = pid_segments([(load, 0, 59, "pid", 10.0, "high"), (load, 60, 399, "pid", 100.0, conf)])
+    return df, seg
+
+
+def test_rise_and_settle_synthetic():
+    from fridge_twin.actuators import pid
+    df, seg = one_step()
+    st = pid.pid_steps(df, seg)
+    assert list(st.columns) == ["step_id", "t", "sp_from", "sp_to", "rise_min", "settle_min", "overshoot_pct", "saturated"]
+    assert len(st) == 1 and st.sp_from.iloc[0] == 10.0 and st.sp_to.iloc[0] == 100.0
+    assert st.t.iloc[0] == df.index[60]
+    assert abs(st.rise_min.iloc[0] - 10 * np.log(9)) <= 1.5                    # 10 -> 90 %: tau ln 9
+    assert abs(st.settle_min.iloc[0] - 10 * np.log(18)) <= 1.5                 # band 5 Torr of a 90 Torr step: tau ln 18
+    assert st.overshoot_pct.iloc[0] < 1 and not st.saturated.iloc[0]
+
+
+def test_saturated_step_flagged():
+    from fridge_twin.actuators import pid
+    valve = np.full(400, 0.1)
+    valve[60:80] = 0.28                                                        # pinned at the observed max during the rise
+    df, seg = one_step(valve=valve)
+    assert pid.valve_limits(df, seg) == (0.1, 0.28)
+    assert bool(pid.pid_steps(df, seg).saturated.iloc[0])
+    valve = np.full(400, 0.1)
+    valve[60:80] = 0.0                                                         # or shut at 0
+    df, seg = one_step(valve=valve)
+    assert bool(pid.pid_steps(df, seg).saturated.iloc[0])
+
+
+def test_low_confidence_segments_skipped():
+    from fridge_twin.actuators import pid
+    df, seg = one_step(conf="transition")
+    assert pid.pid_steps(df, seg).empty
+    df, seg = one_step(conf="low")
+    assert pid.pid_steps(df, seg).empty
+    df, seg = one_step(conf="medium")
+    assert len(pid.pid_steps(df, seg)) == 1
+    assert len(pid.pid_steps(df, seg, min_conf="high")) == 0
+
+
+def test_l08_segments_ignored():
+    from fridge_twin.actuators import pid
+    df, seg = one_step(load="L08")
+    assert pid.pid_steps(df, seg).empty
+    valve = np.full(400, 0.1)
+    valve[380:386] = 0.9
+    df2, seg2 = one_step(valve=valve, load="L08")
+    assert np.isnan(pid.valve_limits(df2, seg2)[1]) and pid.sawtooth(df2, seg2).empty
+    df3, seg3 = one_step()
+    assert pid.valve_limits(df3, pd.concat([seg3, seg2.assign(segment_id="X")]))[1] == 0.28
+
+
+def test_manual_to_pid_is_a_step_and_a_gap_breaks_it():
+    from fridge_twin.actuators import pid
+    df = pid_frame(step_response(), np.full(400, 0.1))
+    seg = pid_segments([("L06", 0, 59, "manual", 10.0, "low"), ("L06", 60, 399, "pid", 100.0, "high")])
+    assert len(pid.pid_steps(df, seg)) == 1
+    far = pid_segments([("L06", 0, 20, "manual", 10.0, "low"), ("L06", 60, 399, "pid", 100.0, "high")])
+    assert pid.pid_steps(df, far).empty                                        # not consecutive: 39 min of nothing between
+    same = pid_segments([("L06", 0, 59, "pid", 100.0, "high"), ("L06", 60, 399, "pid", 100.0, "high")])
+    assert pid.pid_steps(df, same).empty                                       # the set point did not change
+
+
+def test_step_timing_goes_by_timestamp_not_position():
+    from fridge_twin.actuators import pid
+    df, seg = one_step()
+    gap = df.drop(df.index[70:75])                                             # five minutes lost inside the rise
+    full = pid.pid_steps(df, seg).settle_min.iloc[0]
+    assert abs(pid.pid_steps(gap, seg).settle_min.iloc[0] - full) <= 1.5
+
+
+def saw_frame(amps, period=8.0, seg_len=100):
+    n = seg_len * len(amps)
+    m = np.arange(n)
+    amp = np.repeat(np.asarray(amps, float), seg_len)
+    valve = 0.1 + amp / 2 * np.sin(2 * np.pi * m / period)                     # peak-to-peak = amp
+    df = pid_frame(np.full(n, 100.0), valve, nose=70.0)
+    seg = pid_segments([("L07", k * seg_len, (k + 1) * seg_len - 1, "pid", 100.0, "high") for k in range(len(amps))])
+    return df, seg
+
+
+def test_sawtooth_period_recovered():
+    from fridge_twin.actuators import pid
+    df, seg = saw_frame([0.04], seg_len=240)
+    s = pid.sawtooth(df, seg)
+    assert list(s.columns) == ["segment_id", "period_min", "amplitude_turns", "nose_pct_median"]
+    assert len(s) == 1 and abs(s.period_min.iloc[0] - 8) <= 0.5
+    assert abs(s.amplitude_turns.iloc[0] - 0.04) <= 0.006 and s.nose_pct_median.iloc[0] == 70.0
+
+
+def test_instabilities_are_the_top_5_percent_of_amplitude():
+    from fridge_twin.actuators import pid
+    df, seg = saw_frame([0.01] * 19 + [0.1])
+    inst = pid.instabilities(df, seg)
+    assert list(inst.segment_id) == ["S019"] and inst.nose_pct_median.iloc[0] == 70.0
+
+
+def steps_frame(rise_lo, rise_hi, settle_lo, settle_hi, n=4):
+    rows = []
+    for k in range(n):
+        for sp, r, s in ((10.0, rise_lo, settle_lo), (100.0, rise_hi, settle_hi)):
+            rows.append(dict(step_id=len(rows), t=minute_index(5)[0], sp_from=1.0, sp_to=sp, rise_min=r + k * 0.1,
+                             settle_min=s + k * 0.1, overshoot_pct=0.0, saturated=False))
+    return pd.DataFrame(rows)
+
+
+def test_bands_merged_when_similar():
+    from fridge_twin.actuators import pid
+    rows = pid.pid_constants(steps_frame(10, 12, 20, 24), (0.0, 0.28), n_segments=5)
+    assert [r.name for r in rows] == ["pid_rise_time_min", "pid_settling_time_min", "gvb_min_turns", "gvb_max_turns"]
+    rise = rows[0]
+    assert rise.status == "measured" and rise.n_events == 8 and 10 <= rise.value <= 12.5
+    assert rows[2].value == 0.0 and rows[3].value == 0.28 and rows[3].status == "measured"
+
+
+def test_bands_split_when_they_differ_by_more_than_50_percent():
+    from fridge_twin.actuators import pid
+    rows = {r.name: r for r in pid.pid_constants(steps_frame(5, 20, 20, 24), (0.0, 0.28), n_segments=5)}
+    assert {"pid_rise_time_min_low", "pid_rise_time_min_high"} <= set(rows)
+    assert "pid_settling_time_min_low" not in rows                             # settling bands are within 50 %
+    assert rows["pid_rise_time_min_low"].value < rows["pid_rise_time_min_high"].value
+
+
+def test_constants_below_the_threshold_are_not_enough_data():
+    from fridge_twin.actuators import pid
+    rows = pid.pid_constants(steps_frame(5, 6, 9, 10, n=1).iloc[:2], (0.0, 0.28), n_segments=2)
+    assert all(r.status == "not_enough_data" and np.isnan(r.value) for r in rows)
+    sat = steps_frame(5, 6, 9, 10).assign(saturated=True)
+    assert pid.pid_constants(sat, (0.0, 0.28), n_segments=5)[0].status == "not_enough_data"   # saturated steps do not count

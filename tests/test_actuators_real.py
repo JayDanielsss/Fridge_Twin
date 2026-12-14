@@ -172,3 +172,27 @@ def test_milestones_cover_train_fills_only(lag_run):
     assert section.constants[0].status == "measured" and section.constants[0].value > 0
     assert (ms.loc[ms.ap_top_already, "ap_top_min"].isna()).all()                # already wet: blank, never 0
     assert not (ms[[c for c in ms if c.endswith("_min")]] == 0).any().any()
+
+
+# ------------------------------------------------------------------ GV-bypass PID (#28)
+
+def test_pid_section_reads_only_train_and_writes_outputs(tmp_path):
+    from fridge_twin.actuators import Context, pid, train_windows
+    seg_path = TRAIN.parent / "setpoint_segments.csv"
+    if not seg_path.exists():
+        pytest.skip("outputs/dataset/setpoint_segments.csv not available")
+    opened, real_csv, real_pq = [], pd.read_csv, pd.read_parquet
+    mp = pytest.MonkeyPatch()
+    mp.setattr(pd, "read_csv", lambda p, *a, **k: (opened.append(str(p)), real_csv(p, *a, **k))[1])
+    mp.setattr(pd, "read_parquet", lambda p, *a, **k: (opened.append(str(p)), real_pq(p, *a, **k))[1])
+    ctx = Context(root=ROOT, dataset=TRAIN.parent, labels=REPO / "outputs" / "labels", out=tmp_path, windows=train_windows(ROOT))
+    try:
+        section = pid.pid_section(ctx)
+    finally:
+        mp.undo()
+    assert not any(p.endswith("test.parquet") for p in opened)
+    steps = pd.read_csv(tmp_path / "pid_steps.csv", parse_dates=["t"])
+    assert list(steps.columns) == pid.STEP_COLS and (tmp_path / "plots" / "pid_steps.png").exists()
+    assert (pd.to_datetime(steps.t, utc=True) <= pd.Timestamp("2024-06-21 12:00", tz=CENTRAL)).all()      # L07 ends Jun 21
+    assert {c.name for c in section.constants} >= set(pid.NAMES)
+    assert section.title == "PID: ideal tracker and its gap"
