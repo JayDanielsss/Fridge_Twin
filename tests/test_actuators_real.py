@@ -147,6 +147,9 @@ def test_rv_ann_plate_top_dead_time_is_finite_for_top_ups(lag_run):
     m = pd.read_csv(ctx.out / "lag_matrix.csv").set_index(["action", "observation"])
     cell = m.loc[("rv", "obs__ann_plate_top_ohm")]
     assert cell.n >= 3 and np.isfinite(cell.dead_median) and cell.status == "response"
+    assert set(m.status) <= {"response", "no response", "not_enough_data"}
+    assert (m.loc[m.n < 3, "status"] == "not_enough_data").all() and (m.loc[m.n >= 3, "status"] != "not_enough_data").all()
+    assert (m.loc["bv", "status"] == "not_enough_data").all()                  # every bypass event overlaps another action
     ev = pd.read_csv(ctx.out / "events.csv")
     fills = pd.read_csv(REPO / "outputs" / "labels" / "fills.csv").set_index("fill_id")
     top_ups = ev[(ev.action == "rv") & ev.kept & (ev.direction == "open") & (ev.source.map(fills.type) == "top_up")]
@@ -166,3 +169,6 @@ def test_milestones_cover_train_fills_only(lag_run):
     assert set(ms.fill_id) == set(fills[fills.load.isin(["L06", "L07"])].fill_id)
     assert ms.heatex_bottom_min[ms.type == "cold_fill"].isna().all() and ms.heatex_top_min[ms.type == "top_up"].isna().all()
     assert [c.name for c in section.constants] == ["obs_history_min"]
+    assert section.constants[0].status == "measured" and section.constants[0].value > 0
+    assert (ms.loc[ms.ap_top_already, "ap_top_min"].isna()).all()                # already wet: blank, never 0
+    assert not (ms[[c for c in ms if c.endswith("_min")]] == 0).any().any()

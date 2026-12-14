@@ -142,10 +142,21 @@ def events(df: pd.DataFrame, fills: pd.DataFrame, non_fills: pd.DataFrame, quiet
 
 # --------------------------------------------------------------------------- response
 
-def response(obs: pd.Series, t: pd.Timestamp, horizon: int = 120, until: pd.Timestamp | None = None) -> dict:
+def resolution(obs: pd.Series) -> float:
+    """Smallest step a channel makes: the 5th percentile of its nonzero minute-to-minute |change|, 0 if it never
+    changes. It is the noise floor of `response`: a channel that sits on one value has MAD 0, and a one-step
+    flicker of a quantized channel is not a response."""
+    d = obs.asfreq("1min").diff().abs().to_numpy(float)
+    d = d[np.isfinite(d) & (d > 0)]
+    return float(np.quantile(d, 0.05)) if len(d) else 0.0
+
+
+def response(obs: pd.Series, t: pd.Timestamp, horizon: int = 120, until: pd.Timestamp | None = None,
+             floor: float = 0.0) -> dict:
     """Dead time and first-order time constant of `obs` after an event at minute `t`, in minutes from `t`.
 
-    baseline = median of the 10 min before `t`; noise = 3 x MAD of that window. dead time = the first minute
+    baseline = median of the 10 min before `t`; noise = 3 x MAD of that window, at least `floor` (the channel's
+    `resolution`: with MAD 0 a one-step blip would otherwise count). dead time = the first minute
     whose |obs - baseline| beats the noise for 2 consecutive minutes, searched to `horizon`. time constant = time
     from the dead time to 63 % of the change toward the plateau (median of the last quarter of the horizon;
     the last 5 minutes if `until`, the next action change, cuts the window short). `valid` is False if the
@@ -161,7 +172,7 @@ def response(obs: pd.Series, t: pd.Timestamp, horizon: int = 120, until: pd.Time
     if len(pre) < MIN_BASE_POINTS or last < MIN_WINDOW:
         return nan
     base = float(pre.median())
-    noise = 3 * float((pre - base).abs().median())
+    noise = max(3 * float((pre - base).abs().median()), floor)
     d = (post.iloc[:last + 1] - base).to_numpy()
     over = np.abs(d) > noise                                               # NaN compares False
     pair = np.flatnonzero(over[:-1] & over[1:]) if CONSEC == 2 else np.array([], int)
@@ -182,33 +193,39 @@ def _iqr(x) -> float:
     return float(x.quantile(0.75) - x.quantile(0.25)) if len(x) else np.nan
 
 
-def _xcorr_lag(df: pd.DataFrame, ev: pd.DataFrame, action: str, col: str) -> float:
-    """Lag (min) of the peak |cross-correlation| of the differenced action and observation, pooled over the
-    windows [t - 10 min, t + 120 min] of the kept events of `action` only."""
-    if ACTION_COL[action] not in df or ev.empty:
-        return np.nan
-    a, o = df[ACTION_COL[action]].diff(), df[col].diff()
-    lags_ = np.arange(-XCORR_LAGS, XCORR_LAGS + 1)
-    num, ea, eo = np.zeros(len(lags_)), 0.0, 0.0
+def _xcorr_lag(a: pd.Series, o: pd.Series, ev: pd.DataFrame) -> float:
+    """Lag (min) of the peak |cross-correlation| of the differenced action `a` and observation `o`, pooled over
+    the windows [t - 10 min, t + 120 min] of the events `ev`. Both are differenced on the 1-minute grid, so a
+    data gap gives NaN (counted as 0), not a multi-minute jump. A positive lag means the observation follows."""
+    ga, go = a.asfreq("1min").diff(), o.asfreq("1min").diff()
+    pad = XCORR_LAGS
+    edge = 2 * pad + BASE_MIN                                             # zeros beyond the data, wide enough for any window
+    xa = np.pad(np.nan_to_num(ga.to_numpy(float)), edge)
+    xo = np.pad(np.nan_to_num(go.to_numpy(float)), edge)
+    num, ea, eo = np.zeros(2 * pad + 1), 0.0, 0.0
     for t in ev.t:
-        w = pd.date_range(t - BASE_MIN * MIN, t + 120 * MIN, freq="1min")
-        aw = a.reindex(w).fillna(0.0).to_numpy()
-        ow = o.reindex(w).fillna(0.0).to_numpy()
-        ea += float((aw ** 2).sum())
-        eo += float((ow ** 2).sum())
-        for k, lag in enumerate(lags_):
-            ol = o.reindex(w + lag * MIN).fillna(0.0).to_numpy()
-            num[k] += float((aw * ol).sum())
+        if t not in ga.index:
+            continue
+        i = ga.index.get_loc(t) - BASE_MIN + edge                         # window start in the padded arrays
+        n = BASE_MIN + 120 + 1
+        aw, ow = xa[i:i + n], xo[i:i + n]
+        if len(aw) < n:
+            continue
+        ea += float(aw @ aw)
+        eo += float(ow @ ow)
+        num += np.correlate(xo[i - pad:i + n + pad], aw, mode="valid")    # element k pairs aw[j] with obs at lag k - pad
     if ea == 0 or eo == 0:
         return np.nan
-    return float(lags_[int(np.argmax(np.abs(num)))])
+    return float(np.argmax(np.abs(num)) - pad)
 
 
 def lag_matrix(df: pd.DataFrame, events: pd.DataFrame, obs_cols: list[str]) -> pd.DataFrame:
     """One row per action x observation: median and IQR of dead time and time constant over the kept events
     that responded, `n` (kept events judged), `response_frac`, the secondary cross-correlation lag and
-    `status` ('no response' if n < 3 or fewer than half the events responded)."""
+    `status`: `not_enough_data` if n < 3, `no response` if n >= 3 but fewer than half the events responded,
+    else `response`."""
     all_t = events.t.sort_values()
+    floors = {c: resolution(df[c]) for c in obs_cols}
     rows = []
     for action in ACTIONS:
         mine = events[(events.action == action) & events.kept]
@@ -217,17 +234,18 @@ def lag_matrix(df: pd.DataFrame, events: pd.DataFrame, obs_cols: list[str]) -> p
             for t in mine.t:
                 nxt = all_t[all_t > t]
                 until = nxt.iloc[0] if len(nxt) else None
-                res.append(response(df[col], t, until=until))
+                res.append(response(df[col], t, until=until, floor=floors[col]))
             r = pd.DataFrame([x for x in res if x["valid"]], columns=["dead_min", "tau_min", "responded", "valid"])
             n = len(r)
             frac = float(r.responded.mean()) if n else np.nan
-            ok = n >= MIN_EVENTS and frac >= MIN_RESPONSE_FRAC
+            status = ("not_enough_data" if n < MIN_EVENTS else
+                      "response" if frac >= MIN_RESPONSE_FRAC else "no response")
             dead, tau = r.dead_min.dropna(), r.tau_min.dropna()
             rows.append(dict(action=action, observation=col,
                              dead_median=float(dead.median()) if len(dead) else np.nan, dead_iqr=_iqr(dead),
                              tau_median=float(tau.median()) if len(tau) else np.nan, tau_iqr=_iqr(tau),
-                             n=n, response_frac=frac, xcorr_lag=_xcorr_lag(df, mine, action, col) if n else np.nan,
-                             status="response" if ok else "no response"))
+                             n=n, response_frac=frac, xcorr_lag=_xcorr_lag(df[ACTION_COL[action]], df[col], mine) if n and ACTION_COL[action] in df else np.nan,
+                             status=status))
     return pd.DataFrame(rows)
 
 
@@ -251,19 +269,34 @@ def history_constant(matrix: pd.DataFrame, must_keep: list[str] | None = None) -
 
 # --------------------------------------------------------------------------- milestones
 
+def fill_open(df: pd.DataFrame, r) -> pd.Timestamp:
+    """The fill's valve opening to the minute: the earliest refined opening of the valves it moved (the same
+    refinement as the events), the nominal `start` if the command channels show none."""
+    start = central(r.start)
+    opens = [_refine_open(df[ACTION_COL[a]], start, getattr(r, col))
+             for a, col in VALVE_TURNS.items()
+             if ACTION_COL[a] in df and getattr(r, col, np.nan) >= VALVE_MIN_TURNS]
+    return min(opens) if opens else start
+
+
+MILESTONES = ["ap_top", "nose100", "heatex_bottom", "heatex_top"]
+MILESTONE_COLUMNS = ["fill_id", "type", "t_open", *[f"{m}_min" for m in MILESTONES], *[f"{m}_already" for m in MILESTONES]]
+
+
 def milestones(df: pd.DataFrame, fills: pd.DataFrame, search_min: int = 240) -> pd.DataFrame:
-    """Per fill, minutes from the valve opening to: Ann-Plate Top >= 1400 ohm, nose >= 99.5 %, Heat-Ex Bottom
-    wet (top-up; the bath-temperature threshold of ADR-0006, not a fixed 1400 ohm), Heat-Ex Top >= 1400 ohm
-    (cold fill). The search ends `search_min` minutes after the opening or at the next fill's opening. A
-    milestone not reached (or of the other fill type, or never measured) stays NaN. Fills outside `df` are skipped."""
-    t_open = fills.start.map(central)
-    inside = (t_open >= df.index.min()) & (t_open <= df.index.max())
-    f = fills[inside.to_numpy()].assign(t_open=t_open[inside.to_numpy()]).sort_values("t_open")
+    """Per fill, minutes from the valve opening (`fill_open`, the events' time origin) to: Ann-Plate Top >= 1400
+    ohm, nose >= 99.5 %, Heat-Ex Bottom wet (top-up; the bath-temperature threshold of ADR-0006, not a fixed
+    1400 ohm), Heat-Ex Top >= 1400 ohm (cold fill). The search ends `search_min` minutes after the opening or at
+    the next fill's opening. A milestone not reached (or of the other fill type, or never measured) stays NaN.
+    A milestone already reached at the opening minute is NaN too, with `<name>_already` True: 0 would read as a
+    rise time. Fills outside `df` are skipped."""
+    t_open = pd.Series([fill_open(df, r) for r in fills.itertuples()], index=fills.index, dtype=object)
+    inside = np.array([df.index.min() <= t <= df.index.max() for t in t_open], bool)
+    f = fills[inside].assign(t_open=pd.DatetimeIndex(list(t_open[inside]))).sort_values("t_open")
     bath = df["der__fridge_t_k"] if "der__fridge_t_k" in df else pd.Series(np.nan, index=df.index)
-    wet_hxb = df[OBS["hxb"]] - hx_bot_threshold(bath, WET_OHM)
-    reached = {"ap_top_min": df[OBS["ap"]] >= WET_OHM, "nose100_min": df[OBS["nose"]] >= NOSE_FULL,
-               "heatex_bottom_min": wet_hxb >= 0, "heatex_top_min": df[OBS["hxt"]] >= WET_OHM}
-    own = {"heatex_bottom_min": "top_up", "heatex_top_min": "cold_fill"}
+    reached = {"ap_top": df[OBS["ap"]] >= WET_OHM, "nose100": df[OBS["nose"]] >= NOSE_FULL,
+               "heatex_bottom": df[OBS["hxb"]] - hx_bot_threshold(bath, WET_OHM) >= 0, "heatex_top": df[OBS["hxt"]] >= WET_OHM}
+    own = {"heatex_bottom": "top_up", "heatex_top": "cold_fill"}
     nxt = f.t_open.shift(-1)
     out = []
     for r, stop in zip(f.itertuples(), nxt):
@@ -271,34 +304,42 @@ def milestones(df: pd.DataFrame, fills: pd.DataFrame, search_min: int = 240) -> 
         if pd.notna(stop):
             end = min(end, stop - MIN)
         row = dict(fill_id=r.fill_id, type=r.type, t_open=r.t_open)
-        for col, mask in reached.items():
+        for name, mask in reached.items():
             hit = mask.loc[r.t_open:end]
             hit = hit[hit]
-            row[col] = float((hit.index[0] - r.t_open) / MIN) if len(hit) and own.get(col, r.type) == r.type else np.nan
+            mine = own.get(name, r.type) == r.type and len(hit) > 0
+            already = bool(mine and hit.index[0] == r.t_open)
+            row[f"{name}_already"] = already
+            row[f"{name}_min"] = float((hit.index[0] - r.t_open) / MIN) if mine and not already else np.nan
         out.append(row)
-    return pd.DataFrame(out, columns=["fill_id", "type", "t_open", "ap_top_min", "nose100_min",
-                                      "heatex_bottom_min", "heatex_top_min"])
+    return pd.DataFrame(out, columns=MILESTONE_COLUMNS)
 
 
 # --------------------------------------------------------------------------- plot and report section
 
 def plot_matrix(matrix: pd.DataFrame, path: Path) -> None:
-    """Heatmap of the median dead time (min); cells with no response are blank."""
-    dead = matrix.assign(v=matrix.dead_median.where(matrix.status == "response")).pivot(
-        index="action", columns="observation", values="v").reindex(list(ACTIONS))
-    dead = dead[[c for c in matrix.observation.unique()]]
-    fig, ax = plt.subplots(figsize=(1 + 0.62 * dead.shape[1], 3.6), constrained_layout=True)
+    """Heatmap of the median dead time (min). Grey with 'n=k': fewer than 3 events (`not_enough_data`);
+    white: enough events, no response."""
+    cols = list(matrix.observation.unique())
+    pivot = lambda c: matrix.pivot(index="action", columns="observation", values=c).reindex(index=list(ACTIONS), columns=cols)
+    status, n = pivot("status"), pivot("n")
+    dead = pivot("dead_median").where(status == "response").astype(float)
+    fig, ax = plt.subplots(figsize=(1 + 0.62 * len(cols), 3.6), constrained_layout=True)
+    thin = (status == "not_enough_data").to_numpy()
+    ax.imshow(np.where(thin, 1.0, np.nan), cmap="Greys", vmin=0, vmax=2, aspect="auto")
     im = ax.imshow(np.ma.masked_invalid(dead.to_numpy(float)), cmap=SEQ, aspect="auto", vmin=0)
-    ax.set_xticks(range(dead.shape[1]), [short_name(c) for c in dead.columns], rotation=60, ha="right", fontsize=8)
-    ax.set_yticks(range(len(dead)), [ACTION_NAME[a] for a in dead.index])
-    n = matrix.pivot(index="action", columns="observation", values="n").reindex(index=dead.index, columns=dead.columns)
-    for i in range(dead.shape[0]):
-        for j in range(dead.shape[1]):
+    ax.set_xticks(range(len(cols)), [short_name(c) for c in cols], rotation=60, ha="right", fontsize=8)
+    ax.set_yticks(range(len(ACTIONS)), [ACTION_NAME[a] for a in ACTIONS])
+    top = np.nanmax(dead.to_numpy(float)) if np.isfinite(dead.to_numpy(float)).any() else 1.0
+    for i in range(len(ACTIONS)):
+        for j in range(len(cols)):
             v = dead.iat[i, j]
-            ax.text(j, i, "" if np.isnan(v) else f"{v:.0f}", ha="center", va="center", fontsize=7,
-                    color="white" if v < 0.5 * np.nanmax(dead.to_numpy(float)) else INK)
+            if thin[i, j]:
+                ax.text(j, i, f"n={int(n.iat[i, j])}", ha="center", va="center", fontsize=7, color=INK)
+            elif np.isfinite(v):
+                ax.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=7, color="white" if v < 0.5 * top else INK)
     fig.colorbar(im, ax=ax, label="median dead time (min)")
-    ax.set_title("Lag matrix: dead time after an action (blank: no response)", color=INK)
+    ax.set_title("Lag matrix: dead time after an action (grey: fewer than 3 events; white: no response)", color=INK, fontsize=10)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=130)
     plt.close(fig)
@@ -339,11 +380,24 @@ def lag_section(ctx: Context) -> Section:
 
     outcome = ev.drop_reason.str.split(":").str[0].where(~ev.kept, "kept")
     count = pd.crosstab(ev.action, outcome).reset_index()
-    resp = mat[mat.status == "response"]
+    counts = mat.status.value_counts()
+    status_line = ", ".join(f"{counts.get(k, 0)} {k}" for k in ("response", "no response", "not_enough_data"))
+    empty = []
+    for act in ACTIONS:
+        sub = ev[ev.action == act]
+        if len(sub) and not sub.kept.any():
+            why = sub.drop_reason.str.split(":").str[0].value_counts()
+            empty.append(f"No {ACTION_NAME[act]} event is kept ({', '.join(f'{v} {k}' for k, v in why.items())}): its row is "
+                         "`not_enough_data`, not a measured absence of response. The valve is moved together with another action "
+                         "or the GV-bypass PID answers it within minutes, so its own effect cannot be separated.")
     cells = mat.assign(observation=mat.observation.map(short_name))[
         ["action", "observation", "n", "response_frac", "dead_median", "dead_iqr", "tau_median", "tau_iqr", "xcorr_lag", "status"]].round(1)
-    med = ms.groupby("type")[["ap_top_min", "nose100_min", "heatex_bottom_min", "heatex_top_min"]].median().round(1)
-    nfill = ms.groupby("type").size().rename("fills")
+    cols = [f"{m}_min" for m in MILESTONES]
+    med = ms.groupby("type")[cols].median().round(1)
+    already = ms.groupby("type")[[f"{m}_already" for m in MILESTONES]].sum().astype(int)
+    reached = ms.groupby("type")[cols].count().add_suffix("_reached")
+    mtab = med.join(already).join(reached).join(ms.groupby("type").size().rename("fills")).reset_index()
+    resp = mat[mat.status == "response"]
     body = "\n".join([
         f"Train data only ({len(df)} minutes, L06 + L07). Events: valve openings and closes from the fill and non-fill "
         f"tables (refined to the minute in the command channel), GV-bypass steps of at least {GVB_STEP} turns, "
@@ -351,16 +405,22 @@ def lag_section(ctx: Context) -> Section:
         f"it or the {OVERLAP_MIN} min after it; overlapping actions are dropped, never attributed to both.", "",
         f"### Events ({int(ev.kept.sum())} kept of {len(ev)})", "", md_table(count),
         "### Lag matrix", "",
-        "Dead time = first minute beyond 3 x MAD of the 10 min before, for 2 consecutive minutes, searched to 120 min "
-        "(or to the next action change). Time constant = time from the dead time to 63 % of the change to the plateau. "
-        "`no response`: n < 3 or fewer than half the events responded. `xcorr_lag` is the secondary cross-correlation "
+        "Dead time = first minute beyond the noise for 2 consecutive minutes, searched to 120 min (or to the next "
+        "action change); noise = 3 x MAD of the 10 min before, at least the channel's resolution (its smallest "
+        "nonzero step), and the plateau must differ from the baseline by more than the noise. Time constant = time "
+        "from the dead time to 63 % of the change to the plateau. `not_enough_data`: fewer than 3 events. "
+        "`no response`: 3 or more events and fewer than half responded. `xcorr_lag` is the secondary cross-correlation "
         "lag of the differenced series over the event windows only.", "",
+        f"Cells: {status_line}.", "", *[e + "\n" for e in empty],
         md_table(cells), "![lag matrix](plots/lag_matrix.png)", "",
         "### Milestones (minutes from the valve opening, median)", "",
-        md_table(med.join(nfill).reset_index()),
-        "Heat-Ex Bottom counts as wet at the bath-temperature threshold of ADR-0006 (1426 ohm at 1.1 K down to 1253 ohm at "
-        "4.1 K), not the fixed 1400 ohm of the issue text; Heat-Ex Top, Ann-Plate Top at 1400 ohm; nose at 99.5 %.", "",
-        f"### Observation history\n\n`obs_history_min` = {const.value:g} min ({const.status}), from {len(resp)} responding cells; "
-        f"must-keep observations: {', '.join(short_name(c) for c in must)}.\n"
+        md_table(mtab),
+        "`*_already` counts fills where the milestone was already reached at the opening minute: those minutes are "
+        "left blank (0 would read as a rise time) and are not in the medians; `*_reached` counts the fills that reached "
+        "it after the opening. The opening is the same refined minute the events use. Heat-Ex Bottom counts as wet at the "
+        "bath-temperature threshold of ADR-0006 (1426 ohm at 1.1 K down to 1253 ohm at 4.1 K), not the fixed 1400 ohm of "
+        "the issue text; Heat-Ex Top and Ann-Plate Top at 1400 ohm; nose at 99.5 %.", "",
+        (f"### Observation history\n\n`obs_history_min` = {const.value:g} min ({const.status}), from {len(resp)} responding "
+         f"cells; must-keep observations: {', '.join(short_name(c) for c in must)}.\n")
         if not np.isnan(const.value) else "### Observation history\n\nNo responding cell: `obs_history_min` is not_enough_data.\n"])
     return Section("Event lags and milestones", body, [const])

@@ -620,7 +620,7 @@ def test_cell_no_response_below_n3():
     df, ev = matrix_inputs(2)
     m = lags.lag_matrix(df, ev, ["obs__x"]).set_index(["action", "observation"])
     cell = m.loc[("rv", "obs__x")]
-    assert cell.n == 2 and cell.status == "no response"
+    assert cell.n == 2 and cell.status == "not_enough_data"
     df, ev = matrix_inputs(5)
     cell = lags.lag_matrix(df, ev, ["obs__x"]).set_index(["action", "observation"]).loc[("rv", "obs__x")]
     assert cell.n == 5 and cell.status == "response" and cell.response_frac == 1.0
@@ -637,7 +637,7 @@ def test_matrix_has_a_row_for_every_action_and_column():
     assert list(m.columns) == ["action", "observation", "dead_median", "dead_iqr", "tau_median", "tau_iqr", "n",
                                "response_frac", "xcorr_lag", "status"]
     assert set(m.action) == {"rv", "bv", "gvb", "sep"} and len(m) == 4
-    assert (m[m.action != "rv"].status == "no response").all() and (m[m.action != "rv"].n == 0).all()
+    assert (m[m.action != "rv"].status == "not_enough_data").all() and (m[m.action != "rv"].n == 0).all()
 
 
 def test_milestones_order_and_blanks():
@@ -657,8 +657,9 @@ def test_milestones_order_and_blanks():
                           "start": [idx[10].tz_localize(None).strftime("%Y-%m-%d %H:%M"), idx[210].tz_localize(None).strftime("%Y-%m-%d %H:%M")],
                           "end": [idx[30].tz_localize(None).strftime("%Y-%m-%d %H:%M")] * 2})
     m = lags.milestones(df, fills).set_index("fill_id")
-    assert list(lags.milestones(df, fills).columns) == ["fill_id", "type", "t_open", "ap_top_min", "nose100_min",
-                                                        "heatex_bottom_min", "heatex_top_min"]
+    assert list(lags.milestones(df, fills).columns) == [
+        "fill_id", "type", "t_open", "ap_top_min", "nose100_min", "heatex_bottom_min", "heatex_top_min",
+        "ap_top_already", "nose100_already", "heatex_bottom_already", "heatex_top_already"]
     a, b = m.loc["F1"], m.loc["F2"]
     assert (a.ap_top_min, a.nose100_min, a.heatex_bottom_min) == (5, 12, 20) and pd.isna(a.heatex_top_min)
     assert a.ap_top_min < a.nose100_min < a.heatex_bottom_min
@@ -672,7 +673,58 @@ def test_milestone_heatex_bottom_follows_bath_temperature():
                        "obs__heat_ex_bottom_ohm": 1300.0, "der__fridge_t_k": 4.0}, index=idx)     # 1300 ohm is wet at 4 K (~1255)
     fills = pd.DataFrame({"fill_id": ["F1"], "type": ["top_up"], "start": [idx[10].tz_localize(None).strftime("%Y-%m-%d %H:%M")],
                           "end": [idx[20].tz_localize(None).strftime("%Y-%m-%d %H:%M")]})
-    assert lags.milestones(df, fills).heatex_bottom_min.iloc[0] == 0          # a fixed 1400 ohm would call it dry
+    m = lags.milestones(df, fills).iloc[0]                                    # a fixed 1400 ohm would call it dry
+    assert m.heatex_bottom_already and pd.isna(m.heatex_bottom_min)           # already wet at the opening: blank, never 0
+    assert not m.ap_top_already and pd.isna(m.ap_top_min)
+
+
+def test_milestones_start_at_the_refined_opening():
+    from fridge_twin.actuators import lags
+    idx = minute_index(120)
+    cmd = np.where(np.arange(120) >= 12, 3.0, 0.0)                            # the valve really opens at minute 12
+    df = pd.DataFrame({"obs__ann_plate_top_ohm": np.where(np.arange(120) >= 17, 1500.0, 1000.0), "obs__nose_lhe_pct": 0.0,
+                       "obs__heat_ex_top_ohm": 0.0, "obs__heat_ex_bottom_ohm": 0.0, "act__rv_cmd_turns": cmd,
+                       "act__bv_cmd_turns": 0.0, "der__fridge_t_k": 1.2}, index=idx)
+    fills = pd.DataFrame({"fill_id": ["F1"], "type": ["top_up"], "start": [idx[10].tz_localize(None).strftime("%Y-%m-%d %H:%M")],
+                          "end": [idx[40].tz_localize(None).strftime("%Y-%m-%d %H:%M")], "max_run_turns": [3.0], "max_bypass_turns": [0.0]})
+    m = lags.milestones(df, fills).iloc[0]
+    ev = lags.events(df, fills, fills.iloc[:0].rename(columns={"fill_id": "non_fill_id"}))
+    assert m.t_open == idx[12] == ev[(ev.action == "rv") & (ev.direction == "open")].t.iloc[0]
+    assert m.ap_top_min == 5
+
+
+def test_quantized_blip_on_a_constant_baseline_is_no_response():
+    from fridge_twin.actuators import lags
+    s = pd.Series(0.0, index=minute_index(300))
+    s.iloc[60:] = 0.5                                                          # one quantum (the channel's step) for good
+    s.iloc[100] = 0.0                                                          # so the channel resolution is 0.5
+    assert lags.resolution(s) == 0.5
+    assert lags.response(s, s.index[60])["responded"]                         # MAD 0 and no floor: spurious response
+    assert not lags.response(s, s.index[60], floor=lags.resolution(s))["responded"]
+    s.iloc[60:] = 2.0                                                          # four quanta: a real step
+    assert lags.response(s, s.index[60], floor=0.5)["responded"]
+    df, ev = matrix_inputs(5, respond=False)
+    q = pd.Series(0.0, index=df.index)
+    for t in ev.t:
+        q[t:t + 60 * lags.MIN] = 0.5                                           # a one-quantum plateau after every event
+    cell = lags.lag_matrix(df.assign(obs__q=q), ev, ["obs__q"]).set_index(["action", "observation"]).loc[("rv", "obs__q")]
+    assert cell.n == 5 and cell.status == "no response" and cell.response_frac == 0.0
+
+
+def test_xcorr_lag_is_found_and_survives_a_gap():
+    from fridge_twin.actuators import lags
+    n = 600
+    idx = minute_index(n)
+    act = pd.Series(0.0, index=idx)
+    obs = pd.Series(0.0, index=idx)
+    ev = pd.DataFrame({"t": [idx[100], idx[300]]})
+    for t0 in (100, 300):
+        act.iloc[t0:] += 1.0
+        obs.iloc[t0 + 7:] += 4.0
+    assert lags._xcorr_lag(act, obs, ev) == 7
+    gap = obs.drop(obs.index[103:108])                                         # minutes missing: no multi-minute jump
+    assert lags._xcorr_lag(act, gap, ev) == 7
+
 
 
 def test_history_rounds_up_to_5():
