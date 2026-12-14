@@ -1,4 +1,4 @@
-"""Characterize the fridge's actuators from train data (L06 + L07 only): valve speeds (#31), interlocks (#26), event lags (#27), the GV-bypass PID (#28).
+"""Characterize the fridge's actuators from train data (L06 + L07 only): valve speeds (#31), interlocks (#26), event lags (#27), the GV-bypass PID (#28), separator priming (#29).
 
     python -m fridge_twin.actuators                       # -> outputs/actuators/constants.csv, report.md, ...
     python -m fridge_twin.actuators --out /tmp/act        # elsewhere
@@ -15,13 +15,14 @@ from . import Context, train_windows
 from .interlocks import interlock_section
 from .lags import lag_section
 from .pid import pid_section
+from .priming import priming_section
 from .report import write_outputs
 from .speeds import valve_speed_section
 
 REPO = Path(__file__).resolve().parents[2]
 
-# Each step is `step(ctx) -> report.Section`. Later modules add theirs here (priming).
-STEPS = [valve_speed_section, interlock_section, lag_section, pid_section]
+# Each step is `step(ctx) -> report.Section`. Later modules add theirs here.
+STEPS = [valve_speed_section, interlock_section, lag_section, pid_section, priming_section]
 
 
 def main(argv: list[str] | None = None) -> int:

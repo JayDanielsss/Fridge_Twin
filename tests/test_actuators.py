@@ -904,3 +904,104 @@ def test_constants_below_the_threshold_are_not_enough_data():
     assert all(r.status == "not_enough_data" and np.isnan(r.value) for r in rows)
     sat = steps_frame(5, 6, 9, 10).assign(saturated=True)
     assert pid.pid_constants(sat, (0.0, 0.28), n_segments=5)[0].status == "not_enough_data"   # saturated steps do not count
+
+
+# ------------------------------------------------------------------ separator priming (#29)
+
+def prime_frame(n, sep):
+    """Train-like frame: separator `sep(minute)` in slm; Ann-Plate Top dry, other probes dry."""
+    idx = minute_index(n)
+    return pd.DataFrame({"act__sep_setpoint_slm": [sep(i) for i in range(n)], "obs__ann_plate_top_ohm": 1000.0,
+                         "obs__nose_lhe_pct": 0.0, "obs__heat_ex_bottom_ohm": 0.0, "obs__heat_ex_top_ohm": 0.0,
+                         "der__fridge_t_k": 1.2}, index=idx)
+
+
+def prime_fills(idx, rows):
+    """rows: [(fill_id, type, open minute, reached_target)]"""
+    return pd.DataFrame({"fill_id": [r[0] for r in rows], "type": [r[1] for r in rows],
+                         "start": [idx[r[2]].tz_localize(None).strftime("%Y-%m-%d %H:%M") for r in rows],
+                         "end": [idx[r[2] + 20].tz_localize(None).strftime("%Y-%m-%d %H:%M") for r in rows],
+                         "reached_target": [r[3] for r in rows]})
+
+
+def test_precool_counts_continuous_minutes():
+    from fridge_twin.actuators import priming
+    # 20 slm from minute 10 to 49 with a dip to 10 slm at minute 30; the valve opens at 50
+    df = prime_frame(120, lambda i: 10.0 if i < 10 or i == 30 or i >= 50 else 20.0)
+    df.iloc[60:, df.columns.get_loc("obs__ann_plate_top_ohm")] = 1500.0        # AP Top wet 10 min after the opening
+    fills = prime_fills(df.index, [("F1", "top_up", 50, "heatex_bottom")])
+    r = priming.precool(df, fills).iloc[0]
+    assert r.precool_min == 19                                                 # minutes 31..49: the dip ends the run
+    assert r.sep_slm == 20 and r.dead_ap_top_min == 10 and not r.ap_top_already and r.outcome == "filled"
+    assert list(priming.precool(df, fills).columns) == priming.COLUMNS
+
+
+def test_precool_is_by_timestamp_a_missing_minute_ends_the_run():
+    from fridge_twin.actuators import priming
+    df = prime_frame(120, lambda i: 20.0).drop(index=minute_index(120)[40])
+    fills = prime_fills(minute_index(120), [("F1", "top_up", 50, "none")])
+    r = priming.precool(df, fills).iloc[0]
+    assert r.precool_min == 9 and r.outcome == "not_reached"                   # minutes 41..49; a positional count would say 50
+
+
+def test_already_wet_fill_has_no_dead_time():
+    from fridge_twin.actuators import priming
+    df = prime_frame(120, lambda i: 20.0)
+    df["obs__ann_plate_top_ohm"] = 1500.0                                      # wet at the opening
+    fills = prime_fills(df.index, [("F1", "top_up", 50, "heatex_bottom")])
+    r = priming.precool(df, fills).iloc[0]
+    assert r.ap_top_already and np.isnan(r.dead_ap_top_min)
+
+
+def knee_frame(slope_after=0.0, n=20, noise=0.5, seed=1, type_="top_up"):
+    rng = np.random.default_rng(seed)
+    x = np.linspace(0, 60, n)
+    y = np.where(x < 30, 60 - 1.5 * x, 15 + slope_after * (x - 30)) + rng.normal(0, noise, n)
+    return pd.DataFrame({"fill_id": [f"F{i}" for i in range(n)], "type": type_, "sep_slm": 20.0, "precool_min": x,
+                         "dead_ap_top_min": y, "ap_top_already": False, "outcome": "filled"})
+
+
+def test_knee_found_synthetic():
+    from fridge_twin.actuators import priming
+    k = priming.knee(knee_frame())
+    assert k["accepted"] and abs(k["knee_min"] - 30) <= 4
+    assert abs(k["slope_after"]) < 0.3 and k["n_before"] >= 4 and k["n_after"] >= 4
+
+
+def test_no_knee_falls_back():
+    from fridge_twin.actuators import priming
+    from fridge_twin.actuators.constants import write_constants
+    k = priming.knee(knee_frame(slope_after=-1.4))                             # keeps falling: no plateau
+    assert not k["accepted"]
+    rows = {c.name: c for c in priming.priming_constants(knee_frame(slope_after=-1.4))}
+    assert rows["prime_minutes_top_up"].status == "procedure_fallback" and rows["prime_minutes_top_up"].value == 30
+    assert rows["prime_minutes_cold_fill"].status == "procedure_fallback" and rows["prime_minutes_cold_fill"].value == 105
+    assert not priming.knee(knee_frame(n=6))["accepted"]                       # fewer than 4 on each side
+
+
+def test_already_wet_fills_stay_out_of_the_fit():
+    from fridge_twin.actuators import priming
+    d = knee_frame()
+    wet = d.iloc[:12].assign(ap_top_already=True, dead_ap_top_min=np.nan, fill_id="W")
+    assert priming.knee(pd.concat([d, wet]))["accepted"] and priming.knee(pd.concat([d, wet]))["n_before"] + \
+        priming.knee(pd.concat([d, wet]))["n_after"] == len(d)
+
+
+def test_sparse_setpoints_not_enough_data():
+    from fridge_twin.actuators import priming
+    d = pd.concat([knee_frame(), knee_frame().iloc[:2].assign(sep_slm=30.0), knee_frame().iloc[:1].assign(sep_slm=40.0)])
+    rows = {c.name: c for c in priming.priming_constants(d)}
+    for slm, n in ((25, 0), (30, 2), (40, 1)):
+        c = rows[f"prime_fills_{slm}_slm"]
+        assert c.status == "not_enough_data" and c.value == n and c.n_events == n
+    assert rows["prime_minutes_top_up"].status == "measured"                   # the 30/40 slm fills stay out of the 20 slm fit
+
+
+def test_types_separate():
+    from fridge_twin.actuators import priming
+    d = pd.concat([knee_frame(type_="top_up"), knee_frame(slope_after=-1.4, type_="cold_fill").assign(fill_id="C")])
+    rows = {c.name: c for c in priming.priming_constants(d)}
+    assert rows["prime_minutes_top_up"].status == "measured" and 26 <= rows["prime_minutes_top_up"].value <= 34
+    assert rows["prime_minutes_cold_fill"].status == "procedure_fallback" and rows["prime_minutes_cold_fill"].value == 105
+    for c in rows.values():
+        c.__post_init__()                                                      # every status is a valid one

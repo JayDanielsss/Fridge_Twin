@@ -196,3 +196,27 @@ def test_pid_section_reads_only_train_and_writes_outputs(tmp_path):
     assert (pd.to_datetime(steps.t, utc=True) <= pd.Timestamp("2024-06-21 12:00", tz=CENTRAL)).all()      # L07 ends Jun 21
     assert {c.name for c in section.constants} >= set(pid.NAMES)
     assert section.title == "PID: ideal tracker and its gap"
+
+
+# ------------------------------------------------------------------ separator priming (#29)
+
+def test_priming_section_reads_only_train_and_writes_outputs(tmp_path):
+    from fridge_twin.actuators import Context, priming, train_windows
+    labels = REPO / "outputs" / "labels"
+    if not (labels / "fills.csv").exists():
+        pytest.skip("outputs/labels/fills.csv not available")
+    opened, real_csv, real_pq = [], pd.read_csv, pd.read_parquet
+    mp = pytest.MonkeyPatch()
+    mp.setattr(pd, "read_csv", lambda p, *a, **k: (opened.append(str(p)), real_csv(p, *a, **k))[1])
+    mp.setattr(pd, "read_parquet", lambda p, *a, **k: (opened.append(str(p)), real_pq(p, *a, **k))[1])
+    ctx = Context(root=ROOT, dataset=TRAIN.parent, labels=labels, out=tmp_path, windows=train_windows(ROOT))
+    try:
+        section = priming.priming_section(ctx)
+    finally:
+        mp.undo()
+    assert not any(p.endswith("test.parquet") for p in opened)
+    tab = pd.read_csv(tmp_path / "priming.csv")
+    assert list(tab.columns) == priming.COLUMNS and (tmp_path / "plots" / "priming.png").exists()
+    fills = pd.read_csv(labels / "fills.csv")
+    assert set(tab.fill_id) <= set(fills[fills["load"].isin(["L06", "L07"])].fill_id)     # no L08 fill
+    assert {"prime_minutes_top_up", "prime_minutes_cold_fill"} <= {c.name for c in section.constants}
