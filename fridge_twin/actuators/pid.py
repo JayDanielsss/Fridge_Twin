@@ -42,6 +42,7 @@ BAND_DIFF = 0.5                                # bands are split only if their m
 INSTAB_PCT = 5                                 # instabilities flag the top this-many percent of segments by amplitude
 NOSE_HIGH_PCT = 95.0                           # a flagged episode at or above this nose level does not match "nose level dropped"
 SAW_INTERP_LIMIT = 5                           # minutes of gap bridged by interpolation in the sawtooth; longer gaps are left out
+FULL_OPEN_TURNS = 0.23                         # GV bypass at or above this is fully open (~0.237): a hand move, not the PID
 LARGE_FACTOR = 10                              # a segment is large when its amplitude is above this times the median segment amplitude
 STEP_COLS = ["step_id", "t", "sp_from", "sp_to", "rise_min", "settle_min", "overshoot_pct", "saturated", "settle_censored"]
 SAW_COLS = ["segment_id", "period_min", "amplitude_turns", "nose_pct_median"]
@@ -162,13 +163,20 @@ def _saw_one(v: pd.Series) -> tuple[float, float]:
 
 def sawtooth(df: pd.DataFrame, segments: pd.DataFrame, min_conf: str = "medium") -> pd.DataFrame:
     """Per qualifying pid segment of at least 60 min (its first 15 min left out): FFT-peak period and peak-to-peak of
-    the detrended valve (minus its 61 min rolling median), with the median nose level."""
+    the detrended valve (minus its 61 min rolling median), with the median nose level.
+
+    The segment is cut at the first minute the valve is fully open (`FULL_OPEN_TURNS`): an operator fully opens the
+    GV bypass by hand after a TE hold or for a fill, and that move (and whatever follows it) is not PID oscillation."""
     s = _segments(segments)
     s = s[_qualifying_pid(s, min_conf) & ((s.end - s.start) / MIN + 1 >= SAW_MIN_MIN)]
     valve, nose = _grid(df["act__gvb_pos_turns"]), df["obs__nose_lhe_pct"]
     rows = []
     for r in s.itertuples():
-        period, amp = _saw_one(valve[r.start + SAW_SKIP_MIN * MIN:r.end])
+        v = valve[r.start + SAW_SKIP_MIN * MIN:r.end]
+        full = v.index[v >= FULL_OPEN_TURNS]
+        if len(full):
+            v = v[:full[0] - MIN]
+        period, amp = _saw_one(v)
         rows.append(dict(segment_id=r.segment_id, period_min=period, amplitude_turns=amp,
                          nose_pct_median=float(nose[r.start:r.end].median())))
     return pd.DataFrame(rows, columns=SAW_COLS)

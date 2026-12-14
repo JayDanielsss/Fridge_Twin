@@ -14,6 +14,7 @@ import pandas as pd  # noqa: E402
 from ..util import md_table  # noqa: E402
 from . import Context, Section  # noqa: E402
 from .constants import MIN_EVENTS, Constant  # noqa: E402
+from .decisions import GVB_SAME_DRIVE  # noqa: E402
 
 INK = "#333333"
 OPEN, CLOSE = "#257de0", "#ec4647"
@@ -29,7 +30,7 @@ GVB_GAP = 2                  # samples of rest tolerated inside a run
 MOVE_COLUMNS = ["valve", "direction", "t_cmd", "delay_s", "speed_turns_s", "d_turns"]
 GVB_COLUMNS = ["t_start", "t_end", "d_turns", "speed_turns_s", "nose_pct"]
 GVB_MIN_RUN_S = 5.0          # shorter runs are 1-3 samples: their slope is set by the 1.6 s resolution, not by the motor
-GVB_QUANTILE = 0.95          # gvb_speed_max is this quantile of the kept runs
+GVB_QUANTILE = 0.95          # gvb_speed_p95 is this quantile of the kept runs
 DRY_NOSE_PCT = 1.0           # a run that starts with the raw nose level at or below this is in a dry fridge (the dataset's own `dry` threshold)
 
 
@@ -138,8 +139,9 @@ def _iqr(x: pd.Series) -> float:
 
 
 def speed_constants(moves: pd.DataFrame, gvb: pd.DataFrame) -> list[Constant]:
-    """rv/bv speed (open, close; one shared speed when the medians are within 20 %), gvb_speed_max/median
-    and valve_cmd_delay. Fewer than `MIN_EVENTS` events gives `not_enough_data` and no value."""
+    """rv/bv speed (open, close; one shared speed when the medians are within 20 %), gvb_speed_p95/median (measured),
+    gvb_speed_max (assumed: the RV speed, see `decisions.GVB_SAME_DRIVE`) and valve_cmd_delay. Fewer than
+    `MIN_EVENTS` events gives `not_enough_data` and no value."""
     nan = float("nan")
     rows = []
     for valve in ("rv", "bv"):
@@ -162,7 +164,10 @@ def speed_constants(moves: pd.DataFrame, gvb: pd.DataFrame) -> list[Constant]:
     status = "measured" if ok else "not_enough_data"
     kept = (f"runs of >= 0.02 turns lasting >= {GVB_MIN_RUN_S:g} s, nose level > {DRY_NOSE_PCT:g} % at the start "
             f"({len(g)} of {len(gvb)} runs)")
-    rows.append(Constant("gvb_speed_max", float(g.quantile(GVB_QUANTILE)) if ok else nan, "turns/s", len(g), nan,
+    rv = next(r for r in rows if r.name == "rv_speed_open")
+    rows.append(Constant("gvb_speed_max", rv.value, "turns/s", rv.n_events, nan, GVB_SAME_DRIVE,
+                         "assumed" if rv.status == "measured" else "not_enough_data"))
+    rows.append(Constant("gvb_speed_p95", float(g.quantile(GVB_QUANTILE)) if ok else nan, "turns/s", len(g), nan,
                          f"resolution-limited; p95 of runs >= {GVB_MIN_RUN_S:g} s, dry-fridge runs excluded ({kept}); "
                          "a lower bound on the motor speed: the pot has 0.004-turn dither and 1.6 s samples", status))
     rows.append(Constant("gvb_speed_median", float(g.median()) if ok else nan, "turns/s", len(g), _iqr(g) if ok else nan,
@@ -266,7 +271,8 @@ def valve_speed_section(ctx: Context) -> Section:
 
     consts = speed_constants(moves, gvb)
     kept = gvb_kept(gvb)
-    gmax = next(c for c in consts if c.name == "gvb_speed_max")
+    gmax = next(c for c in consts if c.name == "gvb_speed_p95")
+    gassumed = next(c for c in consts if c.name == "gvb_speed_max")
     gmed = next(c for c in consts if c.name == "gvb_speed_median")
     n_short = int(((gvb.t_end - gvb.t_start).dt.total_seconds() < GVB_MIN_RUN_S).sum()) if len(gvb) else 0
     n_dry = int(gvb["nose_pct"].le(DRY_NOSE_PCT).sum()) if len(gvb) else 0
@@ -275,9 +281,9 @@ def valve_speed_section(ctx: Context) -> Section:
               f"where the bypass is not being controlled). {len(kept)} runs are kept: median {gmed.value:.3f} turns/s, "
               f"p95 {gmax.value:.3f} turns/s." if gmax.status == "measured" else
               f"{len(gvb)} monotone runs, {len(kept)} kept (>= {GVB_MIN_RUN_S:g} s, not in a dry fridge): too few.")
-    confirm = ([f"`gvb_speed_max` = {gmax.value:.3f} turns/s is resolution-limited (p95 of {len(kept)} runs >= {GVB_MIN_RUN_S:g} s "
-                f"outside a dry fridge), not the motor speed: the pot is read every 1.6 s with 0.004-turn dither. "
-                "Is the GV bypass motor faster than this?"] if gmax.status == "measured" else [])
+    above = (gmax.status == "measured" and gassumed.status == "assumed" and gmax.value > gassumed.value)
+    confirm = ([f"`gvb_speed_p95` = {gmax.value:.3f} turns/s is above the assumed `gvb_speed_max` = {gassumed.value:.3f} "
+                "turns/s (same drive as RV): the assumption does not hold"] if above else [])
     check = (f"{clock['n_minutes']} minutes where the pot moved, median |raw minute mean - store mean| = "
              f"{clock['median_abs_diff']:.4f} turns (limit {clock['tol']}): OK")
     mine = pd.DataFrame([vars(c) for c in consts if c.name.startswith(("rv_", "bv_", "valve_"))]).drop(columns=["unit"])
@@ -292,7 +298,9 @@ def valve_speed_section(ctx: Context) -> Section:
         "actuation lag. The valve speed equals the command's ramp rate.", "",
         "### Constants", "", md_table(mine), "",
         "### GV bypass (no command channel)", "", gv_row,
-        "`gvb_speed_max` is the 95th percentile of those speeds, **resolution-limited**: a lower bound on the motor speed, "
-        "not a measurement of it.", "",
+        "`gvb_speed_p95` is the 95th percentile of those speeds, **resolution-limited**: a lower bound on the motor speed, "
+        "not a measurement of it. The GV bypass logs no command, so its top speed cannot be measured: `gvb_speed_max` is "
+        f"**assumed** equal to the RV speed ({gassumed.value:.3f} turns/s; Jay, 2026-12-14: all three valves use the same "
+        "drive)" + (", and the p95 is below it, as it should be." if gassumed.status == "assumed" and not above else "."), "",
         "![valve moves](plots/valve_moves.png)", ""])
     return Section("Valve speeds", body, consts, confirm=confirm)

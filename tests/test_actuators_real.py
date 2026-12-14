@@ -228,7 +228,7 @@ SPEC_ROWS = ["rv_speed_open", "rv_speed_close", "bv_speed_open", "bv_speed_close
              "interlock_heatex_top_verdict", "interlock_heatex_top_default", "interlock_fill_timer_verdict",
              "interlock_fill_timer_limit_min", "interlock_fill_timer_resets_on_command", "interlock_fill_timer_default",
              "interlock_trip_position_turns", "pid_rise_time_min", "pid_settling_time_min", "gvb_min_turns", "gvb_max_turns",
-             "prime_minutes_top_up", "prime_minutes_cold_fill", "obs_history_min"]
+             "prime_minutes_top_up", "prime_minutes_cold_fill", "priming_required", "gvb_speed_p95", "obs_history_min"]
 FILES = ["constants.csv", "valve_moves.csv", "closes.csv", "events.csv", "lag_matrix.csv", "milestones.csv",
          "pid_steps.csv", "priming.csv", "report.md"]
 
@@ -275,7 +275,7 @@ def test_constants_have_every_spec_row_and_no_thin_measurement(full_run):
     got = read_constants(out / "constants.csv")                            # a validating reader: types follow the status
     assert set(got) == set(c.name)
     for r in c.itertuples():
-        want = {"measured": float, "procedure_fallback": float, "not_enough_data": type(None), "verdict": str, "default": str}[r.status]
+        want = {"measured": float, "assumed": float, "procedure_fallback": float, "not_enough_data": type(None), "verdict": str, "default": str}[r.status]
         assert isinstance(got[r.name], want), r.name
 
 

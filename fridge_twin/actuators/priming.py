@@ -26,6 +26,7 @@ import pandas as pd  # noqa: E402
 from ..util import MIN, md_table  # noqa: E402
 from . import TRAIN_LOADS, Context, Section, skip_warning  # noqa: E402
 from .constants import MIN_EVENTS, Constant  # noqa: E402
+from .decisions import PRIMING_NOTE, PRIMING_REQUIRED  # noqa: E402
 from .lags import milestones  # noqa: E402
 
 SEP = "act__sep_setpoint_slm"
@@ -37,7 +38,7 @@ DAYS_MIN = 1440.0                                 # a median precool of a day or
 FALLBACK_MIN = {"top_up": 30.0, "cold_fill": 105.0}   # procedure: 30 min top-up, 90-120 min cold fill
 TYPES = ("top_up", "cold_fill")
 COLUMNS = ["fill_id", "type", "t_open", "sep_slm", "precool_min", "dead_ap_top_min", "ap_top_already", "outcome"]
-NAMES = ("prime_minutes_top_up", "prime_minutes_cold_fill")
+NAMES = ("prime_minutes_top_up", "prime_minutes_cold_fill")      # reference only: `priming_required` is off
 
 
 def _outcome(reached: pd.Series) -> pd.Series:
@@ -121,11 +122,14 @@ def priming_constants(precool_df: pd.DataFrame) -> list[Constant]:
         n_fit = k["n_before"] + k["n_after"] if k["accepted"] else int((~sub.ap_top_already.astype(bool) & sub.dead_ap_top_min.notna()).sum())
         if k["accepted"] and n_fit >= MIN_EVENTS:
             rows.append(Constant(f"prime_minutes_{t}", k["knee_min"], "min", n_fit, np.nan,
-                                 f"knee of dead time vs precool at {PRIME_SLM:g} slm ({t}); slope after {k['slope_after']:.2f} min/min", "measured"))
+                                 f"knee of dead time vs precool at {PRIME_SLM:g} slm ({t}); slope after {k['slope_after']:.2f} min/min; "
+                                 f"{PRIMING_NOTE}", "measured"))
         else:
             rows.append(Constant(f"prime_minutes_{t}", FALLBACK_MIN[t], "min", n_fit, np.nan,
-                                 f"{no_knee(n_fit)}; {n_fit} fills with a measured dead time ({t}); procedure value" if n_fit < 2 * MIN_SIDE
-                                 else f"{no_knee(n_fit)} with a measured dead time ({t}); procedure value", "procedure_fallback"))
+                                 (f"{no_knee(n_fit)}; {n_fit} fills with a measured dead time ({t}); procedure value" if n_fit < 2 * MIN_SIDE
+                                  else f"{no_knee(n_fit)} with a measured dead time ({t}); procedure value") + f"; {PRIMING_NOTE}",
+                                 "procedure_fallback"))
+    rows.append(Constant("priming_required", "off", "", sum(r.n_events for r in rows), np.nan, PRIMING_REQUIRED, "default"))
     return rows
 
 
@@ -187,7 +191,8 @@ def priming_section(ctx: Context) -> Section:
         skip_warning("priming", [need[k] for k in missing])
         body = f"Skipped: input missing ({', '.join(missing)}). Run the dataset and labels tools first.\n"
         return Section("Separator priming", body, [
-            Constant(n, np.nan, "min", 0, np.nan, "inputs missing", "not_enough_data") for n in NAMES])
+            *[Constant(n, np.nan, "min", 0, np.nan, "inputs missing", "not_enough_data") for n in NAMES],
+            Constant("priming_required", "off", "", 0, np.nan, PRIMING_REQUIRED, "default")])
     df = pd.read_parquet(need["train.parquet"])
     fills = pd.read_csv(need["fills.csv"], keep_default_na=False, na_values=[""])
     fills = fills[fills["load"].isin(TRAIN_LOADS)]
