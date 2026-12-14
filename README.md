@@ -46,7 +46,7 @@ column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate 
 sources), `setpoint_segments.csv` (inferred GV-bypass mode, pressure set point and temperature setpoint, with
 confidence), `plots/setpoint_<load>.png` and `data_card.md` (counts per split, minutes per mode, how often each
 label fires in train and test, label parameters, missing data, known bad channels). The set-point columns are
-not causal: labels only, never observations. Real-data tests build into pytest's tmp dir, never `outputs/`.
+not causal: labels only, never observations (`columns.csv` flags them in `non_causal`; drop them from any model input). Real-data tests build into pytest's tmp dir, never `outputs/`.
 
 ## Observation selection (phase 1, issue #3)
 

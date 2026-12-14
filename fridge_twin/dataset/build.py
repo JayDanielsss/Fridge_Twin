@@ -16,7 +16,7 @@ from .adapter import RAW_CHANNELS, ChannelSpec, Source, SpinQuest2024, _c
 from ..labels.microwaves import microwaves_on
 from .minute_labels import STALE_MIN_MINUTES, minute_labels, nose_fault, nose_stale
 from .saturation import SATURATION, flag_column, saturated
-from .setpoint import SetpointParams, infer, mark_dry
+from .setpoint import NON_CAUSAL, SetpointParams, infer, mark_dry
 
 SPLITS = {"train": ("L06", "L07"), "test": ("L08",)}
 RAG_QUESTIONS = Path(__file__).with_name("rag_questions.csv")   # set-point and nose-probe questions for the RAG
@@ -27,7 +27,7 @@ def rag_questions(path: Path = RAG_QUESTIONS) -> pd.DataFrame:
 
 DERIVED: list[ChannelSpec] = [
     _c("act__gvb_mode", "", "derived:setpoint", "GV bypass mode inferred from its motion: pid / manual / unknown"),
-    _c("act__gvb_p_setpoint_torr", "Torr", "derived:setpoint", "inferred GV-bypass PID pressure set point (NaN unless pid); NOT causal: a label only"),
+    _c("act__gvb_p_setpoint_torr", "Torr", "derived:setpoint", "inferred GV-bypass PID pressure set point (NaN unless pid)"),
     _c("act__sep_setpoint_slm", "slm", "study:Separator_study", "separator flow set point inferred from flow plateaus"),
     _c("ctx__pump_state", "", "study:Pump_Stack_Study", "pump stack: backing / boosters / off / no data"),
     _c("ctx__gate_valve_open", "bool", "derived:pump_state", "gate valve open, inferred from boosters on (no GV channel)"),
@@ -35,7 +35,7 @@ DERIVED: list[ChannelSpec] = [
     _c("ctx__load", "", "timeline:target_loads", "target load id"),
     _c("ctx__insert", "", "timeline:target_loads", "insert type (production / calibration)"),
     _c("ctx__top_cup", "", "timeline:target_loads", "top-cup material"),
-    _c("ctx__temp_setpoint_k", "K", "derived:setpoint", "inferred temperature setpoint (ITS-90 of the pressure plateau); NOT causal: uses pressure after t, a label only"),
+    _c("ctx__temp_setpoint_k", "K", "derived:setpoint", "inferred temperature setpoint (ITS-90 of the pressure plateau)"),
     _c("ctx__temp_setpoint_conf", "", "derived:setpoint", "setpoint confidence: high / medium / low / carried / dry (nose <= 1 % or a false full reading) / none"),
     _c("ctx__temp_setpoint_suspended", "bool", "derived:labels", "minute inside a fill (setpoint suspended)"),
     _c("der__fridge_t_k", "K", "derived:its90", "nose bath temperature from fridge pressure via ITS-90 He-4"),
@@ -60,9 +60,14 @@ DERIVED: list[ChannelSpec] = [
 ]
 
 
+NON_CAUSAL_NOTE = "; NOT causal: uses data after t, a label only (never an observation or replayed context)"
+
+
 def columns_table() -> pd.DataFrame:
+    """One row per column; `non_causal` marks the columns whose value at t uses data after t (setpoint.NON_CAUSAL)."""
     return pd.DataFrame([dict(name=c.column, group=c.group, unit=c.unit, source=c.source,
-                              description=c.description) for c in RAW_CHANNELS + DERIVED])
+                              description=c.description + (NON_CAUSAL_NOTE if c.column in NON_CAUSAL else ""),
+                              non_causal=c.column in NON_CAUSAL) for c in RAW_CHANNELS + DERIVED])
 
 
 def split_of(load_id: str) -> str:

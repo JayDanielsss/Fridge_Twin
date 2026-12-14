@@ -17,7 +17,7 @@ from matplotlib.patches import Patch  # noqa: E402
 
 from .adapter import FRIDGE_100_SATURATION_TORR, FRIDGE_100_SWITCH_TORR  # noqa: E402
 from .minute_labels import MODES, STALE_MIN_MINUTES  # noqa: E402
-from .setpoint import fridge_pressure  # noqa: E402
+from .setpoint import NON_CAUSAL, fridge_pressure  # noqa: E402
 from .vapour import SCALE_MIN  # noqa: E402
 from ..util import md_table, true_runs  # noqa: E402
 
@@ -217,9 +217,13 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         "last segment carried forward), `dry` (nose level <= 1 %: the pressure is not a bath temperature; value kept), `none` (no usable segment in the load). Ramps are listed in the segments "
         "as `transition` but never used. Spread is 1.4826 x MAD. Segments are in `setpoint_segments.csv`; plots in `plots/`.\n",
         "**Not causal.** The set point at minute t uses whole-segment medians, centred rolling windows and a "
-        "backward fill, so it depends on pressure after t. `ctx__temp_setpoint_k`, `ctx__temp_setpoint_conf` and "
-        "`act__gvb_p_setpoint_torr` are labels for analysis: do not feed them to a twin or a policy as "
-        "observations or replayed context (#5).\n",
+        "backward fill, so it depends on pressure after t (the mode, on GV-bypass motion up to ~7 min after t). "
+        f"{', '.join(f'`{c}`' for c in NON_CAUSAL)} are labels for analysis: do not feed them to a twin or a "
+        "policy as observations or replayed context (#5). `columns.csv` flags them in `non_causal`; drop those "
+        "columns before building any model input. The `ctx__temp_setpoint_*` names are kept for compatibility "
+        "despite the `ctx__` prefix.\n",
+        "Set points are rounded by `round_steps` (above Torr, step; first match): "
+        + ", ".join(f"{step:g} Torr above {above:g} Torr" for above, step in params.round_steps) + ".\n",
         "Share of minutes by confidence (%):\n", md_table(conf),
         "Segments:\n", md_table(seg_summary),
         f"`SetpointParams`: `{params.as_dict()}`\n",
