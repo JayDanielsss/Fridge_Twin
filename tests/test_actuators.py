@@ -401,40 +401,70 @@ def test_openings_that_outlast_a_cluster_contradict_it():
     assert il.timer_verdict(make_closes([10.0, 10.1, 10.2]), openings_frame([20.0, 25.0, 9.0]))["verdict"] == "enabled"
 
 
-def hex_inputs(wet_from, close_at=None, minutes=30, open_until=None):
-    idx = pd.date_range("2024-06-15 12:00", periods=minutes, freq="1min", tz=CENTRAL)
-    hex_ = pd.Series(np.where(np.arange(minutes) >= wet_from, 1500.0, 300.0), index=idx)
-    open_ = pd.Series(np.arange(minutes) < (open_until if open_until is not None else minutes), index=idx)
-    c = make_closes([20.0] * 3)
-    c["t"] = idx[0] + pd.Timedelta(minutes=close_at if close_at is not None else 5) + pd.Timedelta(seconds=20)
-    c["heat_ex_top_max_2min"] = [hex_.loc[:t].iloc[-3:].max() for t in c.t]
-    return c.iloc[:1], open_, hex_
+def hex_inputs(n_cases=3, close_after_s=20.0, open_min=1, wet_min=15, drop_minute=None):
+    """n_cases fills 40 min apart: Heat-Ex Top wet from minute 10 for `wet_min` min, the valve open (1-min mean)
+    for `open_min` minutes from minute 10, one unlogged close `close_after_s` after the wet stamp (None: no close)."""
+    idx = pd.date_range("2024-06-15 12:00", periods=40 * n_cases, freq="1min", tz=CENTRAL)
+    m = np.arange(len(idx)) % 40
+    hex_ = pd.Series(np.where((m >= 10) & (m < 10 + wet_min), 1500.0, 300.0), index=idx)
+    open_ = pd.Series((m >= 10) & (m < 10 + open_min), index=idx)
+    if drop_minute is not None:
+        hex_, open_ = hex_.drop(idx[drop_minute]), open_.drop(idx[drop_minute])
+    c = make_closes([20.0] * n_cases)
+    if close_after_s is not None:
+        c["t"] = [idx[40 * k + 10] + pd.Timedelta(seconds=close_after_s) for k in range(n_cases)]
+    c["heat_ex_top_max_2min"] = 1500.0
+    return (c if close_after_s is not None else c.iloc[:0]), open_, hex_
 
 
 def test_heatex_enabled():
-    c, open_, hex_ = hex_inputs(wet_from=10, close_at=10, open_until=11)
+    c, open_, hex_ = hex_inputs(3)
     v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "enabled" and v["n"] == 1
+    assert v["verdict"] == "enabled" and v["n"] == 3 and v["member_ids"] == ["C000", "C001", "C002"]
+
+
+def test_heatex_close_90_s_after_the_crossing_is_enabled_never_disabled():
+    c, open_, hex_ = hex_inputs(3, close_after_s=90.0, open_min=2)       # two wet minutes still read open: the interlock ramp
+    v = il.heatex_verdict(c, open_, hex_)
+    assert v["verdict"] == "enabled" and v["n"] == 3
 
 
 def test_heatex_disabled_when_wet_and_open():
-    c, open_, hex_ = hex_inputs(wet_from=10, close_at=2)                 # valve stays open 20 min after it went wet
+    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=15)      # valve stays open 15 min after it went wet, three times
     v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "disabled" and v["n"] == 1          # one 20-minute run
-    c, open_, hex_ = hex_inputs(wet_from=100, close_at=2)                # never wet: nothing to say
+    assert v["verdict"] == "disabled" and v["n"] == 3 and "15 min" in v["evidence"]
+    c, open_, hex_ = hex_inputs(3, close_after_s=None, wet_min=0)        # never wet: nothing to say
     assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
-    c, open_, hex_ = hex_inputs(wet_from=10, close_at=2, open_until=11)  # wet but the valve closed within a minute
+    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=2)       # wet but the valve closed within two minutes
     assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
+
+
+@pytest.mark.parametrize("n_cases", [1, 2])
+def test_heatex_one_or_two_cases_are_unknown(n_cases):
+    c, open_, hex_ = hex_inputs(n_cases)
+    v = il.heatex_verdict(c, open_, hex_)
+    assert v["verdict"] == "unknown" and v["n"] == n_cases and "C000" in v["evidence"]
+    c, open_, hex_ = hex_inputs(n_cases, close_after_s=None, open_min=15)
+    v = il.heatex_verdict(c, open_, hex_)
+    assert v["verdict"] == "unknown" and "2024-06-15 12:10" in v["evidence"]
+
+
+def test_heatex_run_does_not_join_across_a_missing_minute():
+    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=4)       # 4 wet-and-open minutes per fill: disabled
+    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "disabled"
+    gaps = [hex_.index[40 * k + 12] for k in range(3)]                   # minute 12 of every fill is missing: 2 + 2 minutes
+    v = il.heatex_verdict(c, open_.drop(gaps), hex_.drop(gaps))
+    assert v["verdict"] == "unknown" and v["n"] == 0
 
 
 def test_heatex_valve_left_open_wet_beats_a_close_at_the_crossing():
-    c, open_, hex_ = hex_inputs(wet_from=10, close_at=10)                 # closed at the crossing, but the valve stays open 20 min
+    c, open_, hex_ = hex_inputs(3, close_after_s=20.0, open_min=15)       # closes at the crossing, but the valve stays open 15 min
     v = il.heatex_verdict(c, open_, hex_)
     assert v["verdict"] == "disabled" and "operators" in v["evidence"] and v["member_ids"] == []
 
 
 def test_heatex_logged_close_is_not_a_trip():
-    c, open_, hex_ = hex_inputs(wet_from=10, close_at=10, open_until=11)
+    c, open_, hex_ = hex_inputs(3)
     c["operator_logged"] = True
     assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
 

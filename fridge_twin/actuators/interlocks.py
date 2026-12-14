@@ -38,7 +38,7 @@ CANDIDATE_LIMIT_MIN = 10.0   # no cluster: openings are tested against N022/N081
 PAST_LIMIT_MIN = 1.0         # an opening runs "past" the limit when quiet for more than limit + this
 FILL_TURNS = 1.4             # below this a valve is a trickle feed (the labels' own boundary), not a fill
 HEX_TRIP_S = 120.0           # close at most this long after the stamp of the minute whose mean first reached 1400 ohm
-HEX_OPEN_MIN = 2             # minutes wet with a valve still open that show the interlock is off
+HEX_OPEN_MIN = 3             # consecutive 1-min samples wet with a valve open that show the interlock is off (see heatex_verdict)
 INFORMATIVE_S = 120.0        # a command this long after the opening ramp lets the two timer clocks be told apart
 NAMED = ("N022", "N081")     # the two ~10 min closes of the issue, named by the case ids of rag_answers.json
 
@@ -211,33 +211,43 @@ def timer_verdict(closes: pd.DataFrame, openings: pd.DataFrame) -> dict:
 
 
 def heatex_verdict(closes: pd.DataFrame, open_mask: pd.Series, heat_ex_top: pd.Series) -> dict:
-    """enabled / disabled / unknown for the Heat-Ex Top interlock.
+    """enabled / disabled / unknown for the Heat-Ex Top interlock. Each verdict needs `MIN_EVENTS` cases.
 
-    enabled: at least one close with no logged operator action whose time is within `HEX_TRIP_S` after the
-    stamp of the minute whose mean first reached `HEX_WET_OHM` (the data are 1-minute means: the crossing is
-    somewhere in that minute, so 60 s from it is up to 120 s from the stamp).
-    disabled: Heat-Ex Top at or above 1400 ohm for at least `HEX_OPEN_MIN` consecutive minutes with a valve
-    still open (`open_mask`). A valve left open while wet contradicts a close at the same threshold being the
-    interlock, so disabled wins over enabled. `n` counts the closes (enabled) or the runs (disabled)."""
+    enabled: at least 3 closes with no logged operator action, each within `HEX_TRIP_S` after the stamp of the
+    minute whose mean first reached `HEX_WET_OHM` (the data are 1-minute means: the crossing is somewhere in
+    that minute, so 60 s from it is up to 120 s from the stamp).
+    disabled: at least 3 runs of `HEX_OPEN_MIN` consecutive minutes (by timestamp: a missing minute ends a
+    run) at or above 1400 ohm with a valve open (`open_mask`). Three samples, not two: a close up to 120 s
+    after the crossing stamp may leave two wet-and-open minutes, but the third minute starts at 120 s, after
+    the close window, so a valve open on average through it was not closed by an interlock.
+    A valve left open while wet contradicts closes at the same threshold being the interlock, so disabled
+    wins over enabled. With 1-2 cases of either kind the verdict is unknown and the evidence names them.
+    `n` counts the closes (enabled) or the runs (otherwise)."""
     wet = heat_ex_top >= HEX_WET_OHM
-    crossing = wet & ~wet.shift(1, fill_value=True)
+    one_minute = heat_ex_top.index.to_series().diff() == pd.Timedelta(minutes=1)      # previous sample is the previous minute
+    crossing = wet & ~wet.shift(1, fill_value=True) & one_minute
     hits = []
     for r in closes[~closes.operator_logged.astype(bool)].itertuples():
         near = crossing.index[crossing & (crossing.index <= r.t) & (crossing.index >= r.t - pd.Timedelta(seconds=HEX_TRIP_S))]
         if len(near):
             hits.append(r.close_id)
-    both = (wet & open_mask.reindex(heat_ex_top.index, fill_value=False)).to_numpy()
-    wet_open = [(a, b) for a, b in true_runs(both) if b - a >= HEX_OPEN_MIN]
-    minutes = sum(b - a for a, b in wet_open)
-    if wet_open:
+    both = wet & open_mask.reindex(heat_ex_top.index, fill_value=False).astype(bool)
+    block = (~both | ~one_minute).cumsum()                                              # a new block at every gap or non-wet-open sample
+    lengths = both[both].groupby(block[both]).size()
+    starts = both[both].index.to_series().groupby(block[both]).min()
+    wet_open = [(starts[k], int(n)) for k, n in lengths.items() if n >= HEX_OPEN_MIN]
+    runs = "; ".join(f"{t:%Y-%m-%d %H:%M} ({n} min)" for t, n in wet_open)
+    if len(wet_open) >= MIN_EVENTS:
         also = f"; {len(hits)} unlogged closes right after 1400 ohm are then operators stopping at the target" if hits else ""
         return dict(verdict="disabled", n=len(wet_open), member_ids=[],
-                    evidence=f"{len(wet_open)} runs with Heat-Ex Top >= 1400 ohm for >= {HEX_OPEN_MIN} min and a valve still open "
-                             f"({minutes} min in all){also}")
-    if hits:
+                    evidence=f"{len(wet_open)} runs with Heat-Ex Top >= 1400 ohm and a valve open for >= {HEX_OPEN_MIN} consecutive minutes: "
+                             f"{runs}{also}")
+    if len(hits) >= MIN_EVENTS:
         return dict(verdict="enabled", n=len(hits), member_ids=hits,
-                    evidence=f"{len(hits)} unlogged closes within 60 s of Heat-Ex Top reaching 1400 ohm")
-    return dict(verdict="unknown", n=0, member_ids=[], evidence="no unlogged close at 1400 ohm and no wet-and-open run")
+                    evidence=f"{len(hits)} unlogged closes within 60 s of Heat-Ex Top reaching 1400 ohm: {', '.join(hits)}")
+    return dict(verdict="unknown", n=max(len(hits), len(wet_open)), member_ids=[],
+                evidence=f"fewer than {MIN_EVENTS} cases of either kind: {len(hits)} unlogged closes at 1400 ohm ({', '.join(hits) or 'none'}), "
+                         f"{len(wet_open)} wet-and-open runs ({runs or 'none'})")
 
 
 def interlock_constants(timer: dict, heatex: dict, closes: pd.DataFrame) -> list[Constant]:
