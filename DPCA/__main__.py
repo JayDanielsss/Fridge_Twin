@@ -1,11 +1,14 @@
 """Dynamic PCA detector and twin basis (#34).
 
     python -m DPCA fit                    # outputs/dataset + outputs/labels -> outputs/dpca/{detector,twin_basis}/
+    python -m DPCA detect                 # score L08 with the fitted detector -> outputs/dpca/detector/
+    python -m DPCA report                 # plots and outputs/dpca/report.md
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -13,10 +16,11 @@ from pathlib import Path
 import pandas as pd
 
 from DPCA import io
-from DPCA.core import fit_matrix, fit_model
+from DPCA.core import fit_matrix, fit_model, prepare, spe, t2
 from DPCA.data import channels, fit_mask, load_split, overfill_fill_ids, segment_id
-from DPCA.limits import lolo_limits
-from DPCA.score import choose_twin_k
+from DPCA.limits import alarms, lolo_limits
+from DPCA.report import write_report
+from DPCA.score import choose_twin_k, events, score_detector
 from DPCA.select import choose_lag, parallel_analysis, validation_spe
 
 REPO = Path(__file__).resolve().parents[1]
@@ -74,6 +78,34 @@ def fit(args: argparse.Namespace, argv: list[str]) -> int:
     return 0
 
 
+def detect(args: argparse.Namespace, argv: list[str]) -> int:
+    out = Path(args.out) / "detector"
+    m, lim, _ = io.load(out)
+    df = load_split(Path(args.dataset), "test")  # L08, read only here and by `report`
+    over = overfill_fill_ids(Path(args.labels))
+    X = prepare(m, df, segment_id(df))
+    ts, ss = t2(m, X), spe(m, X)
+    alarm = alarms(ts, ss, lim, n_consec=args.n_consec)
+    ev, summary = score_detector(df, alarm, X.index, events(df, over), fit_mask(df, "detector", over), args.grace_min)
+    pd.DataFrame({"t2": ts, "spe": ss, "alarm": alarm}).to_parquet(out / "statistics_test.parquet")
+    ev.to_csv(out / "events.csv", index=False)
+    summary.update({"grace_min": args.grace_min, "n_consec": args.n_consec, "n_l08_minutes": len(df),
+                    "n_statistic_rows": len(X), "n_alarm": int(alarm.sum())})
+    (out / "detector_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    fa = summary["false_alarm_rate"]
+    print(f"{len(X)} of {len(df)} L08 minutes scored; false-alarm rate "
+          f"{'n/a' if fa is None else f'{fa:.4f}'} ({summary['n_false_alarm']}/{summary['n_normal_scorable']})")
+    for k, p in summary["per_kind"].items():
+        print(f"  {k}: {p['detected']} detected / {p['scorable']} scorable / {p['n']} events")
+    return 0
+
+
+def report(args: argparse.Namespace, argv: list[str]) -> int:
+    path = write_report(Path(args.out), load_split(Path(args.dataset), "test"))
+    print(f"report: {path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog="python -m DPCA", description=__doc__,
@@ -92,6 +124,17 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--crossing-max-min", type=float, default=1.0,
                    help="twin criterion: median crossing error in minutes (default 1)")
     f.set_defaults(run=fit)
+    d = sub.add_parser("detect", help="score L08 with the fitted detector")
+    d.add_argument("--dataset", default=str(REPO / "outputs" / "dataset"), help="folder with test.parquet (#2)")
+    d.add_argument("--labels", default=str(REPO / "outputs" / "labels"), help="folder with fills.csv")
+    d.add_argument("--out", default=str(REPO / "outputs" / "dpca"))
+    d.add_argument("--grace-min", type=int, default=10, help="minutes after an event end an alarm still counts (default 10)")
+    d.add_argument("--n-consec", type=int, default=3, help="consecutive over-limit minutes for an alarm (default 3)")
+    d.set_defaults(run=detect)
+    r = sub.add_parser("report", help="plots and report.md from the fit and detect outputs")
+    r.add_argument("--dataset", default=str(REPO / "outputs" / "dataset"), help="folder with test.parquet (#2)")
+    r.add_argument("--out", default=str(REPO / "outputs" / "dpca"))
+    r.set_defaults(run=report)
     args = ap.parse_args(argv)
     return args.run(args, argv)
 
