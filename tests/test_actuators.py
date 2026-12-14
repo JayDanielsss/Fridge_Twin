@@ -739,7 +739,7 @@ def test_cell_no_response_below_n3():
     assert abs(cell.dead_median - 7) <= 1 and abs(cell.tau_median - 12) <= 1
     df, ev = matrix_inputs(5, respond=False)
     cell = lags.lag_matrix(df, ev, ["obs__x"]).set_index(["action", "observation"]).loc[("rv", "obs__x")]
-    assert cell.status == "no response" and cell.response_frac < 0.5
+    assert cell.status == "no_response" and cell.response_frac < 0.5
 
 
 def test_matrix_has_a_row_for_every_action_and_column():
@@ -820,7 +820,7 @@ def test_quantized_blip_on_a_constant_baseline_is_no_response():
     for t in ev.t:
         q[t:t + 60 * lags.MIN] = 0.5                                           # a one-quantum plateau after every event
     cell = lags.lag_matrix(df.assign(obs__q=q), ev, ["obs__q"]).set_index(["action", "observation"]).loc[("rv", "obs__q")]
-    assert cell.n == 5 and cell.status == "no response" and cell.response_frac == 0.0
+    assert cell.n == 5 and cell.status == "no_response" and cell.response_frac == 0.0
 
 
 def test_xcorr_lag_is_found_and_survives_a_gap():
@@ -850,7 +850,7 @@ def test_history_rounds_up_to_5():
     assert c.name == "obs_history_min" and c.value == 25 and c.status == "measured" and c.unit == "min"
     c = lags.history_constant(mat([(10, 5)] * 5), obs)
     assert c.value == 15                                                      # exactly 15 stays 15
-    none = mat([(10, 5)] * 5).assign(status="no response")
+    none = mat([(10, 5)] * 5).assign(status="no_response")
     c = lags.history_constant(none, obs)
     assert c.status == "not_enough_data" and np.isnan(c.value)
 
@@ -1303,3 +1303,44 @@ def test_pid_confirm_line_single_value_and_unknown_nose():
     two = pd.DataFrame({"amplitude_turns": [0.2, 0.3], "nose_pct_median": [np.nan, np.nan]})
     line = pid.confirm_line(40, two)
     assert "amplitude 0.200 to 0.300 turns" in line and "nose level unknown" in line and "nan" not in line
+
+
+# ------------------------------------------------------------------ final fix wave: M1, M3, M4, M5
+
+def test_too_few_fills_for_a_knee_says_so():
+    from fridge_twin.actuators import priming
+    few = {c.name: c for c in priming.priming_constants(knee_frame(n=6))}["prime_minutes_top_up"]
+    assert few.status == "procedure_fallback" and "too few fills for a knee fit (need 8)" in few.method and "no clean knee" not in few.method
+    flat = {c.name: c for c in priming.priming_constants(knee_frame(slope_after=-1.4, n=20))}["prime_minutes_top_up"]
+    assert flat.status == "procedure_fallback" and "no clean knee in 20 fills" in flat.method
+
+
+def test_lag_status_uses_an_underscore():
+    from fridge_twin.actuators import lags
+    assert "no_response" in lags.STATUSES and "no" + " response" not in lags.STATUSES
+
+
+def test_drop_summary_gives_reasons_and_counts_per_action():
+    from fridge_twin.actuators import lags
+    rv = "overlap: rv open at 14:24, 0 min after"
+    ev = pd.DataFrame({"action": "bv", "kept": False,
+                       "drop_reason": [rv] * 3 + ["overlap: gvb up at 20:29, 0 min after", "another action change within 30 min before: rv close at 20:10"]})
+    text = lags.drop_summary(ev)
+    assert text.startswith("5 dropped") and "3 overlap with rv" in text and "1 overlap with gvb" in text
+    assert "1 another action change within 30 min before (rv)" in text
+
+
+def _missing_files_ctx(tmp_path):
+    from fridge_twin.actuators import Context
+    (tmp_path / "ds").mkdir(exist_ok=True)
+    return Context(root=tmp_path, dataset=tmp_path / "ds", labels=tmp_path / "lb", out=tmp_path, windows=[])
+
+
+@pytest.mark.parametrize("step,name", [("priming_section", "fills.csv"), ("pid_section", "setpoint_segments.csv"), ("lag_section", "selection.csv")])
+def test_skipped_step_warns_on_stderr_naming_the_file(tmp_path, capsys, step, name):
+    from fridge_twin.actuators import lags, pid, priming
+    mod = {"priming_section": priming, "pid_section": pid, "lag_section": lags}[step]
+    sec = getattr(mod, step)(_missing_files_ctx(tmp_path))
+    err = capsys.readouterr().err
+    assert name in err and "skipped" in err
+    assert "Skipped" in sec.body                                                 # the report still says so

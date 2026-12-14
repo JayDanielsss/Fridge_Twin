@@ -22,7 +22,7 @@ import pandas as pd  # noqa: E402
 
 from ..dataset.setpoint import fridge_pressure  # noqa: E402
 from ..util import CENTRAL, MIN, in_intervals, md_table, true_runs  # noqa: E402
-from . import TRAIN_LOADS, Context, Section  # noqa: E402
+from . import TRAIN_LOADS, Context, Section, skip_warning  # noqa: E402
 from .constants import MIN_EVENTS, Constant  # noqa: E402
 from .speeds import GVB_NOISE  # noqa: E402
 
@@ -297,6 +297,7 @@ def pid_section(ctx: Context) -> Section:
     need = {"train.parquet": ctx.dataset / "train.parquet", "setpoint_segments.csv": ctx.dataset / "setpoint_segments.csv"}
     missing = [k for k, v in need.items() if not v.exists()]
     if missing:
+        skip_warning("pid", [need[k] for k in missing])
         body = f"Skipped: input missing ({', '.join(missing)}). Run the dataset tool first.\n"
         return Section("PID: ideal tracker and its gap", body, [
             Constant(n, np.nan, "min" if n.startswith("pid") else "turns", 0, np.nan, "inputs missing", "not_enough_data")

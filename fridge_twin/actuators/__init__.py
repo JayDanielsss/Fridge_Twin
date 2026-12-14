@@ -9,6 +9,7 @@ Each step module owns a `*_section(ctx) -> Section`; `__main__.STEPS` lists them
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,11 @@ def train_windows(root: Path) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
     """(start, end) of each train load, from `target_loads`, in time order."""
     loads = S.target_loads(root, list(TRAIN_LOADS)).sort_values("start")
     return list(zip(loads.start, loads.end))
+
+
+def skip_warning(step: str, missing: list[Path]) -> None:
+    """A step that cannot run because an input file is missing says so on stderr (the CLI still exits 0)."""
+    print(f"warning: {step} step skipped, missing input file(s): {', '.join(str(p) for p in missing)}", file=sys.stderr)
 
 
 @dataclass

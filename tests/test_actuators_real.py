@@ -147,7 +147,7 @@ def test_rv_ann_plate_top_dead_time_is_finite_for_top_ups(lag_run):
     m = pd.read_csv(ctx.out / "lag_matrix.csv").set_index(["action", "observation"])
     cell = m.loc[("rv", "obs__ann_plate_top_ohm")]
     assert cell.n >= 3 and np.isfinite(cell.dead_median) and cell.status == "response"
-    assert set(m.status) <= {"response", "no response", "not_enough_data"}
+    assert set(m.status) <= {"response", "no_response", "not_enough_data"}
     assert (m.loc[m.n < 3, "status"] == "not_enough_data").all() and (m.loc[m.n >= 3, "status"] != "not_enough_data").all()
     assert (m.loc["bv", "status"] == "not_enough_data").all()                  # every bypass event overlaps another action
     ev = pd.read_csv(ctx.out / "events.csv")

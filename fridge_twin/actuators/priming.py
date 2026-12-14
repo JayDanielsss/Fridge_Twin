@@ -24,7 +24,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from ..util import MIN, md_table  # noqa: E402
-from . import TRAIN_LOADS, Context, Section  # noqa: E402
+from . import TRAIN_LOADS, Context, Section, skip_warning  # noqa: E402
 from .constants import MIN_EVENTS, Constant  # noqa: E402
 from .lags import milestones  # noqa: E402
 
@@ -98,6 +98,17 @@ def knee(precool_df: pd.DataFrame) -> dict:
     return out
 
 
+def meas_fit(fit: pd.DataFrame, t: str) -> pd.DataFrame:
+    """The fills of type t in the fit that have a measured dead time (the points the knee is fitted to)."""
+    sub = fit[fit["type"] == t]
+    return sub[~sub.ap_top_already.astype(bool) & sub.dead_ap_top_min.notna()]
+
+
+def no_knee(n: int) -> str:
+    """Why there is no knee: too few fills to fit one (the fit needs `MIN_SIDE` on each side), or the fit is not clean."""
+    return f"too few fills for a knee fit (need {2 * MIN_SIDE})" if n < 2 * MIN_SIDE else f"no clean knee in {n} fills"
+
+
 def priming_constants(precool_df: pd.DataFrame) -> list[Constant]:
     """`prime_minutes_<type>` per fill type from the fills with set point <= 20 slm at t_open - 1 min. Fills below 20 slm
     have precool 0 and are the unprimed reference of the fit; only priming above 20 slm (25 / 30 / 40) is left out: `measured` at the knee if accepted, else the procedure value with `procedure_fallback`.
@@ -113,7 +124,8 @@ def priming_constants(precool_df: pd.DataFrame) -> list[Constant]:
                                  f"knee of dead time vs precool at {PRIME_SLM:g} slm ({t}); slope after {k['slope_after']:.2f} min/min", "measured"))
         else:
             rows.append(Constant(f"prime_minutes_{t}", FALLBACK_MIN[t], "min", n_fit, np.nan,
-                                 f"no clean knee in {n_fit} fills with a measured dead time ({t}); procedure value", "procedure_fallback"))
+                                 f"{no_knee(n_fit)}; {n_fit} fills with a measured dead time ({t}); procedure value" if n_fit < 2 * MIN_SIDE
+                                 else f"{no_knee(n_fit)} with a measured dead time ({t}); procedure value", "procedure_fallback"))
     return rows
 
 
@@ -160,7 +172,7 @@ def _verdicts(fit: pd.DataFrame, ktab: pd.DataFrame) -> list[str]:
             out.append(f"{name} precool runs for days in hold (median {med:.0f} min over {n} fills), so 2024 data cannot identify "
                        f"a {r.type.replace('_', '-')} priming knee; the constant is the procedure value ({FALLBACK_MIN[r.type]:g} min).")
         else:
-            out.append(f"{name}: no clean knee in {n} fills (median precool {med:.0f} min); the constant is the procedure value "
+            out.append(f"{name}: {no_knee(len(meas_fit(fit, r.type)))} (median precool {med:.0f} min); the constant is the procedure value "
                        f"({FALLBACK_MIN[r.type]:g} min).")
         out.append("")
     return out
@@ -172,6 +184,7 @@ def priming_section(ctx: Context) -> Section:
     need = {"train.parquet": ctx.dataset / "train.parquet", "fills.csv": ctx.labels / "fills.csv"}
     missing = [k for k, p in need.items() if not p.exists()]
     if missing:
+        skip_warning("priming", [need[k] for k in missing])
         body = f"Skipped: input missing ({', '.join(missing)}). Run the dataset and labels tools first.\n"
         return Section("Separator priming", body, [
             Constant(n, np.nan, "min", 0, np.nan, "inputs missing", "not_enough_data") for n in NAMES])

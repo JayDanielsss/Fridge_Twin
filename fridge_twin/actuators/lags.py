@@ -20,9 +20,10 @@ import pandas as pd  # noqa: E402
 
 from ..labels.wet import hx_bot_threshold  # noqa: E402
 from ..util import MIN, central, md_table, short_name, true_runs  # noqa: E402
-from . import Context, Section  # noqa: E402
+from . import Context, Section, skip_warning  # noqa: E402
 from .constants import MIN_EVENTS, Constant  # noqa: E402
 
+STATUSES = ("response", "no_response", "not_enough_data")      # lag-matrix cell status
 ACTIONS = ("rv", "bv", "gvb", "sep")
 ACTION_NAME = {"rv": "run valve", "bv": "bypass valve", "gvb": "GV bypass", "sep": "separator set point"}
 ACTION_COL = {"rv": "act__rv_cmd_turns", "bv": "act__bv_cmd_turns", "gvb": "act__gvb_pos_turns",
@@ -182,7 +183,7 @@ def response(obs: pd.Series, t: pd.Timestamp, horizon: int = 120, until: pd.Time
     full = last == horizon
     tail = d[int(0.75 * horizon):] if full else d[max(last - 4, 0):last + 1]
     plateau = float(np.nanmedian(tail)) if np.isfinite(tail).any() else np.nan
-    if not (np.isfinite(plateau) and abs(plateau) > noise):                # a blip that returns to baseline is no response
+    if not (np.isfinite(plateau) and abs(plateau) > noise):                # a blip that returns to baseline is no_response
         return dict(nan, valid=True)
     reach = np.flatnonzero(d[dead:] * np.sign(plateau) >= FRACTION * abs(plateau))
     return dict(dead_min=float(dead), tau_min=float(reach[0]) if len(reach) else np.nan, responded=True, valid=True)
@@ -222,7 +223,7 @@ def _xcorr_lag(a: pd.Series, o: pd.Series, ev: pd.DataFrame) -> float:
 def lag_matrix(df: pd.DataFrame, events: pd.DataFrame, obs_cols: list[str]) -> pd.DataFrame:
     """One row per action x observation: median and IQR of dead time and time constant over the kept events
     that responded, `n` (kept events judged), `response_frac`, the secondary cross-correlation lag and
-    `status`: `not_enough_data` if n < 3, `no response` if n >= 3 but fewer than half the events responded,
+    `status`: `not_enough_data` if n < 3, `no_response` if n >= 3 but fewer than half the events responded,
     else `response`."""
     all_t = events.t.sort_values()
     floors = {c: resolution(df[c]) for c in obs_cols}
@@ -239,7 +240,7 @@ def lag_matrix(df: pd.DataFrame, events: pd.DataFrame, obs_cols: list[str]) -> p
             n = len(r)
             frac = float(r.responded.mean()) if n else np.nan
             status = ("not_enough_data" if n < MIN_EVENTS else
-                      "response" if frac >= MIN_RESPONSE_FRAC else "no response")
+                      "response" if frac >= MIN_RESPONSE_FRAC else "no_response")
             dead, tau = r.dead_min.dropna(), r.tau_min.dropna()
             rows.append(dict(action=action, observation=col,
                              dead_median=float(dead.median()) if len(dead) else np.nan, dead_iqr=_iqr(dead),
@@ -319,7 +320,7 @@ def milestones(df: pd.DataFrame, fills: pd.DataFrame, search_min: int = 240) -> 
 
 def plot_matrix(matrix: pd.DataFrame, path: Path) -> None:
     """Heatmap of the median dead time (min). Grey with 'n=k': fewer than 3 events (`not_enough_data`);
-    white: enough events, no response."""
+    white: enough events, `no_response`."""
     cols = list(matrix.observation.unique())
     pivot = lambda c: matrix.pivot(index="action", columns="observation", values=c).reindex(index=list(ACTIONS), columns=cols)
     status, n = pivot("status"), pivot("n")
@@ -339,7 +340,7 @@ def plot_matrix(matrix: pd.DataFrame, path: Path) -> None:
             elif np.isfinite(v):
                 ax.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=7, color="white" if v < 0.5 * top else INK)
     fig.colorbar(im, ax=ax, label="median dead time (min)")
-    ax.set_title("Lag matrix: dead time after an action (grey: fewer than 3 events; white: no response)", color=INK, fontsize=10)
+    ax.set_title("Lag matrix: dead time after an action (grey: not_enough_data, fewer than 3 events; white: no_response)", color=INK, fontsize=10)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=130)
     plt.close(fig)
@@ -352,9 +353,23 @@ def _load_inputs(ctx: Context):
             "selection.csv": ctx.dataset.parent / "obs_select" / "selection.csv"}
     missing = [k for k, p in need.items() if not p.exists()]
     if missing:
+        skip_warning("lag", [need[k] for k in missing])
         return missing
     return (pd.read_parquet(need["train.parquet"]), pd.read_csv(need["fills.csv"]), pd.read_csv(need["non_fills.csv"]),
             pd.read_csv(need["selection.csv"]))
+
+
+def drop_summary(sub: pd.DataFrame) -> str:
+    """Why the events of one action were dropped, with counts: the reason kind (`overlap`, `another action change within
+    30 min before`) and the other action it names, e.g. '41 dropped: 30 overlap with rv, 4 another action change within 30 min before (rv)'."""
+    parts: dict[str, int] = {}
+    for reason in sub.drop_reason[~sub.kept.astype(bool)]:
+        kind, _, rest = str(reason).partition(":")
+        other = rest.split()[0] if rest.split() else "?"
+        key = f"overlap with {other}" if kind == "overlap" else f"{kind} ({other})"
+        parts[key] = parts.get(key, 0) + 1
+    ordered = sorted(parts.items(), key=lambda kv: -kv[1])
+    return f"{sum(parts.values())} dropped: " + ", ".join(f"{n} {k}" for k, n in ordered)
 
 
 def lag_section(ctx: Context) -> Section:
@@ -381,15 +396,13 @@ def lag_section(ctx: Context) -> Section:
     outcome = ev.drop_reason.str.split(":").str[0].where(~ev.kept, "kept")
     count = pd.crosstab(ev.action, outcome).reset_index()
     counts = mat.status.value_counts()
-    status_line = ", ".join(f"{counts.get(k, 0)} {k}" for k in ("response", "no response", "not_enough_data"))
+    status_line = ", ".join(f"{counts.get(k, 0)} {k}" for k in STATUSES)
     empty = []
     for act in ACTIONS:
         sub = ev[ev.action == act]
         if len(sub) and not sub.kept.any():
-            why = sub.drop_reason.str.split(":").str[0].value_counts()
-            empty.append(f"No {ACTION_NAME[act]} event is kept ({', '.join(f'{v} {k}' for k, v in why.items())}): its row is "
-                         "`not_enough_data`, not a measured absence of response. The valve is moved together with another action "
-                         "or the GV-bypass PID answers it within minutes, so its own effect cannot be separated.")
+            empty.append(f"No {ACTION_NAME[act]} event is kept ({drop_summary(sub)}): its row is `not_enough_data`, "
+                         "not a measured absence of response.")
     cells = mat.assign(observation=mat.observation.map(short_name))[
         ["action", "observation", "n", "response_frac", "dead_median", "dead_iqr", "tau_median", "tau_iqr", "xcorr_lag", "status"]].round(1)
     cols = [f"{m}_min" for m in MILESTONES]
@@ -409,7 +422,7 @@ def lag_section(ctx: Context) -> Section:
         "action change); noise = 3 x MAD of the 10 min before, at least the channel's resolution (its smallest "
         "nonzero step), and the plateau must differ from the baseline by more than the noise. Time constant = time "
         "from the dead time to 63 % of the change to the plateau. `not_enough_data`: fewer than 3 events. "
-        "`no response`: 3 or more events and fewer than half responded. `xcorr_lag` is the secondary cross-correlation "
+        "`no_response`: 3 or more events and fewer than half responded. `xcorr_lag` is the secondary cross-correlation "
         "lag of the differenced series over the event windows only.", "",
         f"Cells: {status_line}.", "", *[e + "\n" for e in empty],
         md_table(cells), "![lag matrix](plots/lag_matrix.png)", "",
