@@ -4,6 +4,7 @@ Columns: name, value, unit, n_events, spread, method, status.
 
 **value** depends on the status:
   - `measured`, `procedure_fallback`: a finite number (the procedure value for a fallback);
+  - `assumed`: a finite number the data cannot measure, set by a maintainer assumption the method states;
   - `not_enough_data`: blank (read back as None); the row exists so a consumer sees the gap, never a number;
   - `verdict`: a word, `enabled` / `disabled` / `unknown` for an interlock, or `yes` / `no` / `unknown` for
     `interlock_fill_timer_resets_on_command` (a yes/no question; it is a `verdict` row when the timer is
@@ -15,7 +16,8 @@ values, blank where it does not apply. **method** says how the row was measured 
 **n_events** is what the number was measured from, row by row:
   - `rv_speed_open|close`, `bv_speed_open|close`: moves of that valve and direction (0.2 turns or more). When open and close share one speed
     the value is pooled but `n_events` still counts that direction only.
-  - `gvb_speed_max`, `gvb_speed_median`: GV-bypass runs kept (at least 5 s long, not in a dry fridge).
+  - `gvb_speed_p95`, `gvb_speed_median`: GV-bypass runs kept (at least 5 s long, not in a dry fridge).
+  - `gvb_speed_max`: assumed equal to the RV speed (same drive); `n_events` is that of `rv_speed_open`.
   - `valve_cmd_delay`: moves, of both valves and both directions, with a measured delay.
   - `interlock_heatex_top_verdict`, `interlock_heatex_top_default`: distinct fills of unlogged closes right after 1400 ohm
     (`enabled`), else wet-and-open runs (`disabled`), else the larger of the two counts (`unknown`).
@@ -26,7 +28,8 @@ values, blank where it does not apply. **method** says how the row was measured 
   - `obs_history_min`: median event count of the (action, observation) cells that set each must-keep observation's longest lag.
   - `pid_rise_time_min*`, `pid_settling_time_min*`: unsaturated set-point steps with a value.
   - `gvb_min_turns`, `gvb_max_turns`: PID segments the extremes were taken from.
-  - `prime_minutes_top_up`, `prime_minutes_cold_fill`: fills in the fit with a measured dead time.
+  - `prime_minutes_top_up`, `prime_minutes_cold_fill`: fills in the fit with a measured dead time. Reference only.
+  - `priming_required`: the same count summed over both fill types.
 """
 
 from __future__ import annotations
@@ -38,8 +41,8 @@ from pathlib import Path
 import pandas as pd
 
 COLUMNS = ["name", "value", "unit", "n_events", "spread", "method", "status"]
-STATUSES = ("measured", "verdict", "procedure_fallback", "not_enough_data", "default")
-NUMERIC_STATUSES = ("measured", "procedure_fallback")
+STATUSES = ("measured", "assumed", "verdict", "procedure_fallback", "not_enough_data", "default")
+NUMERIC_STATUSES = ("measured", "assumed", "procedure_fallback")
 VERDICTS = ("enabled", "disabled", "unknown")           # an interlock
 YES_NO = ("yes", "no", "unknown")                      # `interlock_fill_timer_resets_on_command`
 DEFAULTS = ("on", "off")
@@ -89,7 +92,7 @@ def write_constants(rows: list[Constant], path: Path) -> None:
 
 
 def read_constants(path: Path) -> dict[str, float | str | None]:
-    """name -> value of a constants.csv: a float for `measured` and `procedure_fallback`, None for
+    """name -> value of a constants.csv: a float for `measured`, `assumed` and `procedure_fallback`, None for
     `not_enough_data` (the blank), a word (str) for `verdict` and `default`. Raises ValueError for a
     row that breaks the contract (an unknown status, a value outside its closed set, a duplicate name)."""
     df = pd.read_csv(path, dtype=str, keep_default_na=False)

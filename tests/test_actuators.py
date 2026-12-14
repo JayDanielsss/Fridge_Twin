@@ -164,21 +164,33 @@ def gvb_runs(speeds_, dur, nose):
                          "nose_pct": np.broadcast_to(np.asarray(nose, float), n)})
 
 
-def test_gvb_speed_is_p95_of_long_runs_outside_dry_fridge():
+def test_gvb_speed_p95_is_of_long_runs_outside_dry_fridge():
     sp = list(np.linspace(0.010, 0.030, 40)) + [0.5] * 5 + [0.4] * 5     # 40 good runs, 5 too short, 5 in a dry fridge
     dur = [20.0] * 40 + [1.6] * 5 + [20.0] * 5
     nose = [60.0] * 40 + [60.0] * 5 + [0.2] * 5
     rows = {c.name: c for c in speeds.speed_constants(pd.DataFrame(columns=speeds.MOVE_COLUMNS), gvb_runs(sp, dur, nose))}
-    mx, med = rows["gvb_speed_max"], rows["gvb_speed_median"]
-    assert mx.value == pytest.approx(np.quantile(np.linspace(0.010, 0.030, 40), 0.95))
-    assert med.value == pytest.approx(0.020) and mx.n_events == med.n_events == 40
-    assert np.isnan(mx.spread) and mx.status == "measured"
-    assert "resolution-limited" in mx.method and "p95" in mx.method and "5 s" in mx.method
+    p95, med = rows["gvb_speed_p95"], rows["gvb_speed_median"]
+    assert p95.value == pytest.approx(np.quantile(np.linspace(0.010, 0.030, 40), 0.95))
+    assert med.value == pytest.approx(0.020) and p95.n_events == med.n_events == 40
+    assert np.isnan(p95.spread) and p95.status == "measured"
+    assert "resolution-limited" in p95.method and "p95" in p95.method and "5 s" in p95.method
 
 
-def test_gvb_speed_not_enough_data_after_the_filter():
+def test_gvb_speed_p95_not_enough_data_after_the_filter():
     rows = {c.name: c for c in speeds.speed_constants(pd.DataFrame(columns=speeds.MOVE_COLUMNS), gvb_runs([0.03] * 5, 1.6, 60.0))}
-    assert rows["gvb_speed_max"].status == "not_enough_data" and np.isnan(rows["gvb_speed_max"].value)
+    assert rows["gvb_speed_p95"].status == "not_enough_data" and np.isnan(rows["gvb_speed_p95"].value)
+
+
+def test_gvb_speed_max_is_assumed_to_be_the_run_valve_drive():
+    """Jay, 2026-12-14: the GV bypass is assumed to use the same drive as RV and BV (it has no command channel, so
+    its top speed cannot be measured); the measured p95 stays as a lower-bound check."""
+    mv = pd.concat([moves_frame("rv", "open", [0.080, 0.082, 0.078]), moves_frame("rv", "close", [0.079, 0.080, 0.081])])
+    rows = {c.name: c for c in speeds.speed_constants(mv, gvb_runs(list(np.linspace(0.010, 0.030, 40)), 20.0, 60.0))}
+    mx = rows["gvb_speed_max"]
+    assert mx.status == "assumed" and mx.value == rows["rv_speed_open"].value and mx.unit == "turns/s"
+    assert "same drive" in mx.method and "lower bound" in mx.method
+    none = {c.name: c for c in speeds.speed_constants(pd.DataFrame(columns=speeds.MOVE_COLUMNS), pd.DataFrame())}
+    assert none["gvb_speed_max"].status == "not_enough_data"                   # no RV speed to borrow
 
 
 # ------------------------------------------------------------------ constants.csv
@@ -188,7 +200,7 @@ def test_constants_status_validated(tmp_path):
     write_constants([ok], tmp_path / "c.csv")
     back = pd.read_csv(tmp_path / "c.csv")
     assert list(back.columns) == COLUMNS == ["name", "value", "unit", "n_events", "spread", "method", "status"]
-    assert set(STATUSES) == {"measured", "verdict", "procedure_fallback", "not_enough_data", "default"}
+    assert set(STATUSES) == {"measured", "assumed", "verdict", "procedure_fallback", "not_enough_data", "default"}
     with pytest.raises(ValueError, match="status"):
         write_constants([Constant("x", 1.0, "s", 1, 0.0, "m", "guess")], tmp_path / "bad.csv")
     assert not (tmp_path / "bad.csv").exists()
@@ -205,11 +217,12 @@ def test_read_constants_round_trip_types(tmp_path):
     got = _write_read(tmp_path, [
         Constant("rv_speed_open", 0.08, "turns/s", 5, 0.01, "m", "measured"),
         Constant("prime_minutes_top_up", 30.0, "min", 13, nan, "m", "procedure_fallback"),
+        Constant("gvb_speed_max", 0.08, "turns/s", 93, nan, "m", "assumed"),
         Constant("pid_settling_time_min", nan, "min", 1, nan, "m", "not_enough_data"),
         Constant("interlock_fill_timer_verdict", "disabled", "", 58, nan, "m", "verdict"),
         Constant("interlock_fill_timer_resets_on_command", "no", "", 4, nan, "m", "verdict"),
         Constant("interlock_fill_timer_default", "off", "", 58, nan, "m", "default")])
-    assert got == {"rv_speed_open": 0.08, "prime_minutes_top_up": 30.0, "pid_settling_time_min": None,
+    assert got == {"rv_speed_open": 0.08, "prime_minutes_top_up": 30.0, "gvb_speed_max": 0.08, "pid_settling_time_min": None,
                    "interlock_fill_timer_verdict": "disabled", "interlock_fill_timer_resets_on_command": "no",
                    "interlock_fill_timer_default": "off"}
     assert isinstance(got["rv_speed_open"], float) and got["pid_settling_time_min"] is None
@@ -257,12 +270,12 @@ def test_interlock_rows_follow_the_contract(tmp_path):
     nan = float("nan")
     closes_ = pd.DataFrame({"close_id": ["C1"], "position_after": [0.0]})
     off = interlocks.interlock_constants(dict(verdict="disabled", limit_min=nan, resets_on_command=None, n=58, spread_min=nan, member_ids=[], evidence="e"),
-                                         dict(verdict="unknown", n=3, member_ids=[], evidence="e"), closes_)
+                                         dict(verdict="unknown", n=3, trip_turns=[], evidence="e"), closes_)
     got = _write_read(tmp_path, off)
     assert got["interlock_fill_timer_limit_min"] is None and got["interlock_fill_timer_resets_on_command"] is None
-    assert got["interlock_trip_position_turns"] is None and got["interlock_fill_timer_default"] == "off"
+    assert got["interlock_trip_position_turns"] == 0.5 and got["interlock_fill_timer_default"] == "off"     # the procedure value
     on = interlocks.interlock_constants(dict(verdict="enabled", limit_min=4.0, resets_on_command=None, n=5, spread_min=0.2, member_ids=[], evidence="e"),
-                                        dict(verdict="enabled", n=3, member_ids=[], evidence="e"), closes_)
+                                        dict(verdict="enabled", n=3, trip_turns=[0.5, 0.5, 0.5], evidence="e"), closes_)
     got = _write_read(tmp_path, on)
     assert got["interlock_fill_timer_limit_min"] == 4.0 and got["interlock_fill_timer_resets_on_command"] == "unknown"
 
@@ -317,7 +330,7 @@ def test_never_reads_l08_or_test(tmp_path, monkeypatch):
     c = pd.read_csv(out / "constants.csv", keep_default_na=False)
     assert {"rv_speed_open", "gvb_speed_max", "valve_cmd_delay", "interlock_fill_timer_default"} <= set(c.name)
     assert c.set_index("name").loc["interlock_fill_timer_default", "value"] == "off"
-    speed = c[~c.name.str.startswith("interlock_")]
+    speed = c[~c.name.str.startswith("interlock_") & (c.name != "priming_required")]     # priming_required is Jay's decision
     assert (speed.status == "not_enough_data").all()
 
 
@@ -513,88 +526,77 @@ def test_openings_that_outlast_a_cluster_contradict_it():
     assert il.timer_verdict(make_closes([10.0, 10.1, 10.2]), openings_frame([20.0, 25.0, 9.0]))["verdict"] == "enabled"
 
 
-def hex_inputs(n_cases=3, close_after_s=20.0, open_min=1, wet_min=15, drop_minute=None):
-    """n_cases fills 40 min apart: Heat-Ex Top wet from minute 10 for `wet_min` min, the valve open (1-min mean)
-    for `open_min` minutes from minute 10, one unlogged close `close_after_s` after the wet stamp (None: no close)."""
-    idx = pd.date_range("2024-06-15 12:00", periods=40 * n_cases, freq="1min", tz=CENTRAL)
+def bv_cases(kinds, level=3.0, rate=0.08, dt=1.6):
+    """One fill per kind, 40 min apart: the bypass at `level` turns from minute 2, Heat-Ex Top wet from minute 10 to 25.
+    Then, 20 s after the wet stamp, the bypass command: `trip` ramps to 0.5 turns, holds 60 s, then ramps to 0 (the
+    interlock, then the operator); `manual` ramps straight to 0; `open` stays open to minute 20; `closed` is a fill
+    whose bypass was already shut when Heat-Ex Top went wet (not a test). Returns (raw bypass command, Heat-Ex Top)."""
+    t0 = pd.Timestamp("2024-06-15 12:00", tz=CENTRAL)
+    times, vals = [], []
+    for k, kind in enumerate(kinds):
+        start = t0 + pd.Timedelta(minutes=40 * k)
+        t = np.arange(0, 40 * 60, dt)
+        s = t - 20.0 - 600.0                                            # seconds since the bypass started closing
+        cmd = np.clip((t - 120) * rate, 0, level)                       # opens at minute 2
+        if kind == "trip":
+            cmd = np.where(s >= 0, np.maximum(level - s * rate, 0.5), cmd)
+            hold_end = (level - 0.5) / rate + 60
+            cmd = np.where(s >= hold_end, np.maximum(0.5 - (s - hold_end) * rate, 0), cmd)
+        elif kind == "manual":
+            cmd = np.where(s >= 0, np.maximum(level - s * rate, 0), cmd)
+        elif kind == "open":
+            s2 = t - 1200.0
+            cmd = np.where(s2 >= 0, np.maximum(level - s2 * rate, 0), cmd)
+        elif kind == "closed":
+            cmd = np.where(t >= 300, np.maximum(level - (t - 300) * rate, 0), cmd)
+        times.append(start + pd.to_timedelta(t, unit="s"))
+        vals.append(cmd)
+    bv = pd.Series(np.concatenate(vals), index=times[0].append(times[1:]))
+    idx = pd.date_range(t0, periods=40 * len(kinds), freq="1min", tz=CENTRAL)
     m = np.arange(len(idx)) % 40
-    hex_ = pd.Series(np.where((m >= 10) & (m < 10 + wet_min), 1500.0, 300.0), index=idx)
-    open_ = pd.Series((m >= 10) & (m < 10 + open_min), index=idx)
-    if drop_minute is not None:
-        hex_, open_ = hex_.drop(idx[drop_minute]), open_.drop(idx[drop_minute])
-    c = make_closes([20.0] * n_cases)
-    if close_after_s is not None:
-        c["t"] = [idx[40 * k + 10] + pd.Timedelta(seconds=close_after_s) for k in range(n_cases)]
-    c["heat_ex_top_max_2min"] = 1500.0
-    return (c if close_after_s is not None else c.iloc[:0]), open_, hex_
+    hex_ = pd.Series(np.where((m >= 10) & (m < 25), 1500.0, 300.0), index=idx)
+    return bv, hex_
 
 
-def test_heatex_enabled():
-    c, open_, hex_ = hex_inputs(3)
-    v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "enabled" and v["n"] == 3 and v["member_ids"] == ["C000", "C001", "C002"]
+def test_heatex_enabled_when_the_bypass_stops_at_half_a_turn():
+    """Fridge Fill Procedure: on a Heat-Ex Top trip "the software interlock sets [the bypass] at 0.5 turns"."""
+    bv, hex_ = bv_cases(["trip"] * 3)
+    v = il.heatex_verdict(bv, hex_)
+    assert v["verdict"] == "enabled" and v["n"] == 3 and v["trip_turns"] == [pytest.approx(0.5)] * 3
 
 
-def test_heatex_close_90_s_after_the_crossing_is_enabled_never_disabled():
-    c, open_, hex_ = hex_inputs(3, close_after_s=90.0, open_min=2)       # two wet minutes still read open: the interlock ramp
-    v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "enabled" and v["n"] == 3
+@pytest.mark.parametrize("kind", ["manual", "open"])
+def test_heatex_disabled_when_the_bypass_never_stops_at_half_a_turn(kind):
+    bv, hex_ = bv_cases([kind] * 3)                                      # a hand close straight to 0, or left open
+    v = il.heatex_verdict(bv, hex_)
+    assert v["verdict"] == "disabled" and v["n"] == 3 and "2024-06-15 12:10" in v["evidence"]
 
 
-def test_heatex_disabled_when_wet_and_open():
-    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=15)      # valve stays open 15 min after it went wet, three times
-    v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "disabled" and v["n"] == 3 and "15 min" in v["evidence"]
-    c, open_, hex_ = hex_inputs(3, close_after_s=None, wet_min=0)        # never wet: nothing to say
-    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
-    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=2)       # wet but the valve closed within two minutes
-    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
+def test_heatex_a_shut_bypass_is_no_test():
+    bv, hex_ = bv_cases(["closed"] * 3)
+    v = il.heatex_verdict(bv, hex_)
+    assert v["verdict"] == "unknown" and v["n"] == 0
+    assert il.heatex_verdict(*bv_cases(["trip"] * 3)[:1], hex_.where(hex_ < 1400, 300.0))["n"] == 0    # never wet
 
 
 @pytest.mark.parametrize("n_cases", [1, 2])
 def test_heatex_one_or_two_cases_are_unknown(n_cases):
-    c, open_, hex_ = hex_inputs(n_cases)
-    v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "unknown" and v["n"] == n_cases and "C000" in v["evidence"]
-    c, open_, hex_ = hex_inputs(n_cases, close_after_s=None, open_min=15)
-    v = il.heatex_verdict(c, open_, hex_)
-    assert v["verdict"] == "unknown" and "2024-06-15 12:10" in v["evidence"]
+    v = il.heatex_verdict(*bv_cases(["trip"] * n_cases))
+    assert v["verdict"] == "unknown" and v["n"] == n_cases
+    v = il.heatex_verdict(*bv_cases(["manual"] * n_cases))
+    assert v["verdict"] == "unknown" and "fewer than 3" in v["evidence"]
 
 
-def test_heatex_run_does_not_join_across_a_missing_minute():
-    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=4)       # 4 wet-and-open minutes per fill: disabled
-    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "disabled"
-    gaps = [hex_.index[40 * k + 12] for k in range(3)]                   # minute 12 of every fill is missing: 2 + 2 minutes
-    v = il.heatex_verdict(c, open_.drop(gaps), hex_.drop(gaps))
-    assert v["verdict"] == "unknown" and v["n"] == 0
-
-
-def test_heatex_three_closes_and_one_run_is_unknown():
-    c, open_, hex_ = hex_inputs(3, close_after_s=20.0, open_min=1)
-    open_.iloc[10:13] = True                                             # in the first fill the valve stayed open 3 wet minutes
-    v = il.heatex_verdict(c, open_, hex_)
+def test_heatex_trips_and_misses_together_are_unknown():
+    v = il.heatex_verdict(*bv_cases(["trip", "trip", "trip", "manual"]))
     assert v["verdict"] == "unknown" and "contradictory" in v["evidence"]
-    assert "C000" in v["evidence"] and "2024-06-15 12:10 (3 min" in v["evidence"] and v["member_ids"] == []
 
 
-def test_heatex_three_runs_and_one_close_is_unknown():
-    c, open_, hex_ = hex_inputs(3, close_after_s=None, open_min=15)
-    one = make_closes([20.0])
-    one["t"] = hex_.index[10] + pd.Timedelta(seconds=20)
-    v = il.heatex_verdict(one, open_, hex_)
-    assert v["verdict"] == "unknown" and "contradictory" in v["evidence"] and "C000" in v["evidence"]
-    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "disabled"
-
-
-def test_heatex_closes_of_one_fill_count_once():
-    c, open_, hex_ = hex_inputs(3)
-    c["fill_start"] = c.t.iloc[0].floor("D")                               # all three closes end the same fill
-    v = il.heatex_verdict(c, open_, hex_)
+def test_heatex_crossings_of_one_fill_count_once():
+    bv, hex_ = bv_cases(["manual"] * 3)
+    one_fill = [(bv.index[0], bv.index[-1])]
+    v = il.heatex_verdict(bv, hex_, one_fill)
     assert v["verdict"] == "unknown" and v["n"] == 1
-    c["fill_start"] = [c.t.iloc[0], c.t.iloc[0], c.t.iloc[2]]                # two fills
-    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
-    c["fill_start"] = c.t
-    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "enabled"
 
 
 def test_close_ends_of_one_fill_share_a_fill_start():
@@ -603,31 +605,29 @@ def test_close_ends_of_one_fill_share_a_fill_start():
     assert list(c.valves) == ["RV", "BV"] and c.fill_start.nunique() == 1
 
 
-def test_heatex_logged_close_is_not_a_trip():
-    c, open_, hex_ = hex_inputs(3)
-    c["operator_logged"] = True
-    assert il.heatex_verdict(c, open_, hex_)["verdict"] == "unknown"
-
-
 @pytest.mark.parametrize("timer", ["enabled", "disabled", "unknown"])
 @pytest.mark.parametrize("heatex", ["enabled", "disabled", "unknown"])
 def test_defaults_rule(timer, heatex):
     t = dict(verdict=timer, limit_min=10.2 if timer == "enabled" else float("nan"),
              resets_on_command=False if timer == "enabled" else None, n=5, spread_min=0.4, evidence="e", member_ids=[])
-    h = dict(verdict=heatex, n=2, evidence="e", member_ids=[])
+    h = dict(verdict=heatex, n=2, evidence="e", trip_turns=[0.5, 0.5, 0.5] if heatex == "enabled" else [])
     rows = {c.name: c for c in il.interlock_constants(t, h, make_closes([10.0]))}
-    assert rows["interlock_heatex_top_default"].value == ("off" if heatex == "disabled" else "on")
+    assert rows["interlock_heatex_top_default"].value == "on"                   # Jay, 2026-12-14: always on
     assert rows["interlock_fill_timer_default"].value == ("on" if timer == "enabled" else "off")
     assert rows["interlock_heatex_top_default"].status == rows["interlock_fill_timer_default"].status == "default"
     assert rows["interlock_heatex_top_verdict"].value == heatex and rows["interlock_fill_timer_verdict"].value == timer
     assert rows["interlock_fill_timer_verdict"].status == "verdict"
     assert (rows["interlock_fill_timer_limit_min"].status == "measured") == (timer == "enabled")
+    assert "overfilling" in rows["interlock_heatex_top_default"].method        # why on
     assert {"interlock_trip_position_turns", "interlock_fill_timer_resets_on_command"} <= set(rows)
+    trip = rows["interlock_trip_position_turns"]
+    assert trip.value == pytest.approx(0.5) and "bypass" in trip.method
+    assert trip.status == ("measured" if heatex == "enabled" else "procedure_fallback")
 
 
 def test_constants_csv_stays_readable(tmp_path):
     t = dict(verdict="enabled", limit_min=10.2, resets_on_command=True, n=5, spread_min=0.4, evidence="e", member_ids=["C000", "C001", "C002"])
-    h = dict(verdict="unknown", n=0, evidence="e", member_ids=[])
+    h = dict(verdict="unknown", n=0, evidence="e", trip_turns=[])
     write_constants(il.interlock_constants(t, h, make_closes([10.0, 10.1, 10.2], pos=0.5)), tmp_path / "c.csv")
     c = pd.read_csv(tmp_path / "c.csv", keep_default_na=False).set_index("name")
     assert c.loc["interlock_fill_timer_verdict", "value"] == "enabled"
@@ -977,6 +977,17 @@ def test_sawtooth_period_recovered():
     assert abs(s.amplitude_turns.iloc[0] - 0.04) <= 0.006 and s.nose_pct_median.iloc[0] == 70.0
 
 
+def test_sawtooth_leaves_out_a_manual_full_open():
+    """An operator fully opening the GV bypass at the end of a pid segment (after a TE hold or for a fill) is a hand
+    move, not PID oscillation: the sawtooth is measured on the minutes before it only."""
+    from fridge_twin.actuators import pid
+    df, seg = saw_frame([0.01], seg_len=240)
+    df.loc[df.index[200:230], "act__gvb_pos_turns"] = 0.237                    # 30 min fully open by hand
+    df.loc[df.index[230:], "act__gvb_pos_turns"] = 0.0                         # then closed
+    s = pid.sawtooth(df, seg)
+    assert abs(s.amplitude_turns.iloc[0] - 0.01) <= 0.003 and abs(s.period_min.iloc[0] - 8) <= 0.5
+
+
 def test_instabilities_are_the_top_5_percent_of_amplitude():
     from fridge_twin.actuators import pid
     df, seg = saw_frame([0.01] * 19 + [0.1])
@@ -1143,6 +1154,16 @@ def test_no_knee_falls_back():
     assert not priming.knee(knee_frame(n=6))["accepted"]                       # fewer than 4 on each side
 
 
+def test_priming_is_not_a_hard_requirement():
+    """Jay, 2026-12-14: the environment does not enforce priming; the agent discovers whether precool helps. The
+    prime_minutes_* rows stay as procedure references only."""
+    from fridge_twin.actuators import priming
+    rows = {c.name: c for c in priming.priming_constants(knee_frame(slope_after=-1.4))}
+    req = rows["priming_required"]
+    assert req.value == "off" and req.status == "default" and "agent" in req.method
+    assert "reference only" in rows["prime_minutes_top_up"].method
+
+
 def test_already_wet_fills_stay_out_of_the_fit():
     from fridge_twin.actuators import priming
     d = knee_frame()
@@ -1255,7 +1276,8 @@ def test_report_starts_with_a_constants_summary_and_a_confirm_list(tmp_path):
               Constant("interlock_fill_timer_verdict", "disabled", "", 58, np.nan, "58 openings stayed open", "verdict"),
               Constant("prime_minutes_top_up", 30.0, "min", 13, np.nan, "no clean knee", "procedure_fallback")]
     ctx = Context(root=tmp_path, dataset=tmp_path, labels=tmp_path, out=tmp_path, windows=[])
-    write_outputs(ctx, [Section("A", "body A", consts[:2], confirm=["PID: 2 instability episodes"]), Section("B", "body B", consts[2:])], [])
+    write_outputs(ctx, [Section("A", "body A", consts[:2], confirm=["PID: 2 instability episodes"]), Section("B", "body B", consts[2:])], [],
+                  confirmed={})
     text = (tmp_path / "report.md").read_text()
     summary, rest = text.split("## A", 1)
     assert "| name | value | unit | n | status |" in summary and "rv_speed_open" in summary
@@ -1344,3 +1366,22 @@ def test_skipped_step_warns_on_stderr_naming_the_file(tmp_path, capsys, step, na
     err = capsys.readouterr().err
     assert name in err and "skipped" in err
     assert "Skipped" in sec.body                                                 # the report still says so
+
+
+def test_report_moves_confirmed_items_out_of_the_confirm_list(tmp_path):
+    """A verdict Jay confirmed at the value now in the data is listed as confirmed, with his note; a confirmation of
+    a different value (the data changed since) leaves the item to confirm, naming the old value."""
+    from fridge_twin.actuators import Context, Section
+    from fridge_twin.actuators.constants import Constant
+    from fridge_twin.actuators.report import write_outputs
+    consts = [Constant("interlock_fill_timer_verdict", "disabled", "", 58, np.nan, "58 openings stayed open", "verdict"),
+              Constant("interlock_heatex_top_verdict", "enabled", "", 3, np.nan, "3 trips", "verdict")]
+    ctx = Context(root=tmp_path, dataset=tmp_path, labels=tmp_path, out=tmp_path, windows=[])
+    confirmed = {"interlock_fill_timer_verdict": ("disabled", "no timer, default off"),
+                 "interlock_heatex_top_verdict": ("unknown", "most likely off in early June")}
+    write_outputs(ctx, [Section("A", "body A", consts)], [], confirmed=confirmed, decided="2026-12-14")
+    text = (tmp_path / "report.md").read_text().split("## A", 1)[0]
+    todo, done = text.split("### For Jay to confirm")[1].split("### Confirmed by Jay (2026-12-14)")
+    assert "interlock_fill_timer_verdict" in done and "no timer, default off" in done
+    assert "interlock_fill_timer_verdict" not in todo
+    assert "interlock_heatex_top_verdict" in todo and "confirmed as unknown" in todo

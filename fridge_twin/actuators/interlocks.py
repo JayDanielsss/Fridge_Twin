@@ -3,8 +3,8 @@
 A *close* is the run or bypass command dropping to <= `CLOSED_TURNS` after being open, found in the raw
 ~1.6 s samples. A close by an interlock and a close by an operator look the same in the command channel, so
 no single close is attributed: the timer verdict rests on closes that cluster at one elapsed time while no
-logbook entry or mention is near them (`timer_verdict`), the Heat-Ex Top verdict on closes right after the
-sensor reaches 1400 ohm, and on valves that stay open while it is wet (`heatex_verdict`).
+logbook entry or mention is near them (`timer_verdict`), the Heat-Ex Top verdict on its procedure signature: a trip
+sets the bypass to 0.5 turns when the sensor reaches 1400 ohm (`heatex_verdict`).
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from .. import sources as S  # noqa: E402
 from ..util import CENTRAL, md_table, true_runs  # noqa: E402
 from . import Context, Section  # noqa: E402
 from .constants import MIN_EVENTS, Constant  # noqa: E402
+from .decisions import HEATEX_DEFAULT  # noqa: E402
 from .speeds import CMD_CHANGE, INK, MAX_DT_S, OPEN  # noqa: E402
 
 CLOSED_TURNS = 0.05          # a command at or below this is closed
@@ -38,7 +39,8 @@ CANDIDATE_LIMIT_MIN = 10.0   # no cluster: openings are tested against N022/N081
 PAST_LIMIT_MIN = 1.0         # an opening runs "past" the limit when quiet for more than limit + this
 FILL_TURNS = 1.4             # below this a valve is a trickle feed (the labels' own boundary), not a fill
 HEX_TRIP_S = 120.0           # close at most this long after the stamp of the minute whose mean first reached 1400 ohm
-HEX_OPEN_MIN = 3             # consecutive 1-min samples wet with a valve open that show the interlock is off (see heatex_verdict)
+TRIP_TURNS = 0.5             # a Heat-Ex Top trip sets the bypass here (Fridge Fill Procedure); the operator then sets 0
+TRIP_TOL = 0.05
 INFORMATIVE_S = 120.0        # a command this long after the opening ramp lets the two timer clocks be told apart
 NAMED = ("N022", "N081")     # the two ~10 min closes of the issue, named by the case ids of rag_answers.json
 
@@ -227,68 +229,67 @@ def timer_verdict(closes: pd.DataFrame, openings: pd.DataFrame) -> dict:
                          f"{len(long_open)} fill openings past {limit:.1f} min (need {MIN_EVENTS})")
 
 
-def heatex_verdict(closes: pd.DataFrame, open_mask: pd.Series, heat_ex_top: pd.Series,
-                   positions: pd.DataFrame | None = None) -> dict:
-    """enabled / disabled / unknown for the Heat-Ex Top interlock. Contradictory evidence is unknown.
+def _stops_at_trip(bv: pd.Series) -> float | None:
+    """The command value if the bypass command rests (two equal samples in a row) within `TRIP_TOL` of `TRIP_TURNS`."""
+    v = bv.to_numpy()
+    rest = np.flatnonzero((np.abs(np.diff(v)) < 1e-6) & (np.abs(v[1:] - TRIP_TURNS) <= TRIP_TOL))
+    return float(v[rest[0] + 1]) if len(rest) else None
 
-    Supporting closes: unlogged closes within `HEX_TRIP_S` after the stamp of the minute whose mean first
-    reached `HEX_WET_OHM` (1-minute means: the crossing is somewhere in that minute, so 60 s from it is up
-    to 120 s from the stamp). Closes of the same fill (`fill_start`; the close id if the column is absent)
-    count once.
-    Wet-and-open runs: at least `HEX_OPEN_MIN` consecutive minutes (by timestamp: a missing minute ends a
-    run) at or above 1400 ohm with a valve open (`open_mask`). Three samples, not two: a close up to 120 s
-    after the crossing stamp may leave two wet-and-open minutes, but the third starts at 120 s, after the
-    close window, so a valve open on average through it was not closed by an interlock.
-    enabled: >= 3 supporting closes from distinct fills and no run. disabled: >= 3 runs and no supporting
-    close. Anything else (both kinds present, or too few) is unknown. The evidence lists both sides: the
-    closes by id, the runs by start, length and (with `positions`, columns rv/bv) the valve positions.
-    `n` counts the distinct fills of supporting closes (enabled) or the runs (otherwise)."""
+
+def heatex_verdict(bv: pd.Series, heat_ex_top: pd.Series, fills: list[tuple[pd.Timestamp, pd.Timestamp]] | None = None) -> dict:
+    """enabled / disabled / unknown for the Heat-Ex Top interlock, from its signature in the Fridge Fill Procedure:
+    when Heat-Ex Top reaches 1400 ohm "the software interlock sets [the bypass valve] at 0.5 turns automatically",
+    and the operator then sets 0 by hand. A close straight to 0 is not a trip.
+
+    A test is a wet crossing (the 1-min mean first at or above `HEX_WET_OHM`, the minute before dry) with the raw
+    bypass command `bv` above `TRIP_TURNS` + `TRIP_TOL` at the crossing stamp. It trips if the command rests within
+    `TRIP_TOL` of `TRIP_TURNS` within `HEX_TRIP_S` of the stamp. Crossings inside one of `fills` ((start, end)) count
+    as one test per fill (tripped if any of them tripped). enabled: >= 3 tripped fills and no missed one; disabled:
+    >= 3 missed and no tripped one; anything else is unknown. `n` counts the fills of the winning side (unknown: the
+    larger side); `trip_turns` lists the rest positions of the trips."""
     wet = heat_ex_top >= HEX_WET_OHM
-    one_minute = heat_ex_top.index.to_series().diff() == pd.Timedelta(minutes=1)      # previous sample is the previous minute
+    one_minute = heat_ex_top.index.to_series().diff() == pd.Timedelta(minutes=1)
     crossing = wet & ~wet.shift(1, fill_value=True) & one_minute
-    hit_rows = []
-    for r in closes[~closes.operator_logged.astype(bool)].itertuples():
-        near = crossing.index[crossing & (crossing.index <= r.t) & (crossing.index >= r.t - pd.Timedelta(seconds=HEX_TRIP_S))]
-        if len(near):
-            hit_rows.append((r.close_id, getattr(r, "fill_start", r.close_id)))
-    hits = [c for c, _ in hit_rows]
-    fills = len({f for _, f in hit_rows})
-    both = wet & open_mask.reindex(heat_ex_top.index, fill_value=False).astype(bool)
-    block = (~both | ~one_minute).cumsum()                                              # a new block at every gap or non-wet-open sample
-    lengths = both[both].groupby(block[both]).size()
-    starts = both[both].index.to_series().groupby(block[both]).agg(["min", "max"])
-    wet_open = [(starts.loc[k, "min"], starts.loc[k, "max"], int(n)) for k, n in lengths.items() if n >= HEX_OPEN_MIN]
-
-    def where(a, z):
-        if positions is None:
-            return ""
-        w = positions.loc[a:z]
-        return f", RV max {w.rv.max():.1f}, BV max {w.bv.max():.1f} turns"
-    runs = "; ".join(f"{a:%Y-%m-%d %H:%M} ({n} min{where(a, z)})" for a, z, n in wet_open)
-    sides = (f"{len(hits)} unlogged closes right after 1400 ohm from {fills} fills ({', '.join(hits) or 'none'}); "
-             f"{len(wet_open)} wet-and-open runs of >= {HEX_OPEN_MIN} min ({runs or 'none'})")
-    if fills >= MIN_EVENTS and not wet_open:
-        return dict(verdict="enabled", n=fills, member_ids=hits, evidence=sides)
-    if len(wet_open) >= MIN_EVENTS and not hits:
-        return dict(verdict="disabled", n=len(wet_open), member_ids=[], evidence=sides)
-    why = "contradictory evidence" if hits and wet_open else f"fewer than {MIN_EVENTS} cases"
-    return dict(verdict="unknown", n=max(fills, len(wet_open)), member_ids=[], evidence=f"{why}: {sides}")
+    bv = bv[~bv.index.duplicated()].sort_index()
+    tests: dict[object, list] = {}
+    for t in crossing.index[crossing]:
+        before = bv[:t]
+        if not len(before) or before.iloc[-1] <= TRIP_TURNS + TRIP_TOL:
+            continue
+        stop = _stops_at_trip(bv[t - pd.Timedelta(seconds=60):t + pd.Timedelta(seconds=HEX_TRIP_S)])
+        fill = next((a for a, z in (fills or []) if a <= t <= z), t)
+        tests.setdefault(fill, []).append((t, stop))
+    tripped = {f: [s for _, s in v if s is not None] for f, v in tests.items() if any(s is not None for _, s in v)}
+    missed = [min(t for t, _ in v) for f, v in tests.items() if f not in tripped]
+    trips = [s for v in tripped.values() for s in v]
+    fmt = lambda ts: ", ".join(f"{x:%Y-%m-%d %H:%M}" for x in sorted(ts)) or "none"
+    sides = (f"{len(tests)} fills where Heat-Ex Top went wet with the bypass above {TRIP_TURNS + TRIP_TOL:g} turns: "
+             f"{len(tripped)} stopped at {TRIP_TURNS:g} turns ({fmt([min(t for t, _ in tests[f]) for f in tripped])}), "
+             f"{len(missed)} did not ({fmt(missed)})")
+    if len(tripped) >= MIN_EVENTS and not missed:
+        return dict(verdict="enabled", n=len(tripped), trip_turns=trips, evidence=sides)
+    if len(missed) >= MIN_EVENTS and not tripped:
+        return dict(verdict="disabled", n=len(missed), trip_turns=[], evidence=sides)
+    why = "contradictory evidence" if tripped and missed else f"fewer than {MIN_EVENTS} cases"
+    return dict(verdict="unknown", n=max(len(tripped), len(missed)), trip_turns=[], evidence=f"{why}: {sides}")
 
 
 def interlock_constants(timer: dict, heatex: dict, closes: pd.DataFrame) -> list[Constant]:
-    """The constants.csv rows. Defaults: Heat-Ex Top on unless disabled; fill timer on only if enabled.
-    Verdict words are the `value` (a string); numbers stay numbers. `interlock_trip_position_turns` is the
-    median `position_after` of the closes attributed to an interlock (timer cluster, Heat-Ex Top hits)."""
+    """The constants.csv rows. Defaults: Heat-Ex Top always on (`decisions.HEATEX_DEFAULT`); fill timer on only if enabled.
+    Verdict words are the `value` (a string); numbers stay numbers. `interlock_trip_position_turns` is the median
+    rest position of the trips seen (the timer cluster's `position_after`, the Heat-Ex Top trips' `trip_turns`)
+    when there are 3 or more, else the procedure value `TRIP_TURNS` for the bypass valve."""
     nan = float("nan")
     on = timer["verdict"] == "enabled"
-    members = (set(timer["member_ids"]) if on else set()) | (set(heatex["member_ids"]) if heatex["verdict"] == "enabled" else set())
-    pos = closes.loc[closes.close_id.isin(members), "position_after"]
+    members = set(timer["member_ids"]) if on else set()
+    pos = pd.concat([closes.loc[closes.close_id.isin(members), "position_after"],
+                     pd.Series(heatex["trip_turns"] if heatex["verdict"] == "enabled" else [], dtype=float)])
     resets = {True: "yes", False: "no", None: "unknown"}[timer["resets_on_command"]]
     pos_ok = len(pos) >= MIN_EVENTS
     return [
         Constant("interlock_heatex_top_verdict", heatex["verdict"], "", heatex["n"], nan, heatex["evidence"], "verdict"),
-        Constant("interlock_heatex_top_default", "off" if heatex["verdict"] == "disabled" else "on", "", heatex["n"], nan,
-                 "on unless the verdict is disabled", "default"),
+        Constant("interlock_heatex_top_default", "on", "", heatex["n"], nan,
+                 HEATEX_DEFAULT, "default"),
         Constant("interlock_fill_timer_verdict", timer["verdict"], "", timer["n"], nan, timer["evidence"], "verdict"),
         Constant("interlock_fill_timer_limit_min", timer["limit_min"] if on else nan, "min", timer["n"] if on else 0,
                  timer["spread_min"] if on else nan, "median elapsed time of the clustered unlogged closes",
@@ -299,10 +300,12 @@ def interlock_constants(timer: dict, heatex: dict, closes: pd.DataFrame) -> list
                  "verdict" if on else "not_enough_data"),
         Constant("interlock_fill_timer_default", "on" if on else "off", "", timer["n"], nan,
                  "on at the measured limit only if the verdict is enabled", "default"),
-        Constant("interlock_trip_position_turns", float(pos.median()) if pos_ok else nan, "turns", len(pos),
+        Constant("interlock_trip_position_turns", float(pos.median()) if pos_ok else TRIP_TURNS, "turns", len(pos),
                  float(pos.quantile(0.75) - pos.quantile(0.25)) if pos_ok else nan,
-                 "median position after the closes attributed to an interlock",
-                 "measured" if pos_ok else "not_enough_data"),
+                 "median rest position of the bypass after the trips seen" if pos_ok else
+                 f"no trip seen; procedure value: a Heat-Ex Top trip sets the bypass valve (only) to {TRIP_TURNS:g} turns, "
+                 "and the operator then sets 0 (Fridge Fill Procedure wiki; Jay, 2026-12-14)",
+                 "measured" if pos_ok else "procedure_fallback"),
     ]
 
 
@@ -376,16 +379,14 @@ def interlock_section(ctx: Context) -> Section:
     Reads the raw fridge_valve files of the train windows, `obs__heat_ex_top_ohm` and the valve commands from
     train.parquet, and the logbook mentions of `ctx.labels`. Writes closes.csv and plots/closes_elapsed.png."""
     raw = ctx.raw("fridge_valve")
-    train = pd.read_parquet(ctx.dataset / "train.parquet", columns=["obs__heat_ex_top_ohm", "act__rv_cmd_turns", "act__bv_cmd_turns"])
+    train = pd.read_parquet(ctx.dataset / "train.parquet", columns=["obs__heat_ex_top_ohm"])
     hex_top = train["obs__heat_ex_top_ohm"]
-    open_mask = (train["act__rv_cmd_turns"] >= FILL_TURNS) | (train["act__bv_cmd_turns"] >= FILL_TURNS)
     mpath = ctx.labels / "logbook_mentions.csv"
     mentions = pd.read_csv(mpath) if mpath.exists() else pd.DataFrame(columns=["entry", "ref_time", "stated_start", "stated_end"])
     table = closes(raw, hex_top, mentions, _entries(ctx))
     table.to_csv(ctx.out / "closes.csv", index=False)
     opens = openings(raw)
-    timer, heatex = timer_verdict(table, opens), heatex_verdict(table, open_mask, hex_top,
-                                                   train[["act__rv_cmd_turns", "act__bv_cmd_turns"]].set_axis(["rv", "bv"], axis=1))
+    timer, heatex = timer_verdict(table, opens), heatex_verdict(raw["Bypass Valve"], hex_top, _fill_starts(raw))
     consts = interlock_constants(timer, heatex, table)
     plot_closes_elapsed(table, ctx.out / "plots" / "closes_elapsed.png")
 
