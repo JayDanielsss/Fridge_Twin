@@ -92,3 +92,113 @@ def test_every_report_check_passes(lab):
     from fridge_twin.labels.report import _checks
     chk = _checks(lab)
     assert len(chk) == 4 and (chk.result == "pass").all(), chk.to_string()
+
+
+def test_review_app_saves_times_verdicts_and_notes(lab, tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    from types import SimpleNamespace
+
+    import matplotlib.dates as mdates
+
+    from fridge_twin.labels.plots import _write_review, events, read_review
+    from fridge_twin.labels.review import ReviewApp, build_queue
+
+    ev = events(lab)
+    _write_review(tmp_path, ev)
+    queue = build_queue(ev, read_review(tmp_path), category="fill")
+    assert queue[0] == "F001" and all(q.startswith("F") for q in queue)
+    app = ReviewApp(lab, ev, tmp_path, queue)
+    e = app.event
+    # left click sets the start, right click the end, at the cursor time rounded to the minute
+    t = e.start - pd.Timedelta(minutes=6, seconds=20)
+    app._on_click(SimpleNamespace(inaxes=app.axes[2], xdata=mdates.date2num(t), button=1))
+    app._on_key(SimpleNamespace(key="}"))                       # end one minute later than the label's
+    row = read_review(tmp_path).set_index("id").loc["F001"]
+    assert row.new_start == f"{e.start - pd.Timedelta(minutes=6):%Y-%m-%d %H:%M}"
+    assert row.new_end == f"{e.end + pd.Timedelta(minutes=1):%Y-%m-%d %H:%M}"
+    app.set_time("end", e.start - pd.Timedelta(hours=1))        # end before start: ignored
+    assert read_review(tmp_path).set_index("id").loc["F001"].new_end == row.new_end
+    app.note_box.set_val("RV opens at the new start")            # TextBox submits on set_val
+    app._on_key(SimpleNamespace(key="1"))                       # ok, saved, next event
+    assert app.eid == queue[1]
+    app.verdict("wrong")
+    r = read_review(tmp_path).set_index("id")
+    assert (r.loc["F001", "verdict"], r.loc["F001", "note"]) == ("ok", "RV opens at the new start")
+    assert r.loc[queue[1], "verdict"] == "wrong" and r.loc[queue[1], "new_start"] == ""
+    app.goto("f001")
+    assert app.new_start is not None and app.note_box.text == "RV opens at the new start"
+    app.reset_times()
+    r = read_review(tmp_path).set_index("id")
+    assert r.loc["F001", "new_start"] == r.loc["F001", "new_end"] == "" and r.loc["F001", "verdict"] == "ok"
+    _write_review(tmp_path, ev)                                 # regenerating keeps all of it
+    assert read_review(tmp_path).set_index("id").loc[queue[1], "verdict"] == "wrong"
+
+
+def test_review_app_exclude_and_escape(lab, tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    from types import SimpleNamespace
+
+    import matplotlib.pyplot as plt
+
+    from fridge_twin.labels.plots import _write_review, events, read_review
+    from fridge_twin.labels.review import ReviewApp
+
+    ev = events(lab)
+    _write_review(tmp_path, ev)
+    app = ReviewApp(lab, ev, tmp_path, ["F001", "F002", "F003"])
+    app._on_key(SimpleNamespace(key="4"))                       # exclude, saved, next
+    app._on_key(SimpleNamespace(key="x"))                       # x is exclude too
+    r = read_review(tmp_path).set_index("id")
+    assert r.loc["F001", "verdict"] == r.loc["F002", "verdict"] == "exclude" and app.eid == "F003"
+    app.goto("F001")
+    assert "EXCLUDED" in app.verdict_txt.get_text()
+    # Esc while typing leaves the box (saving the note) and keeps the window open
+    app.note_box.begin_typing()
+    app.note_box.set_val("duplicate of F003")
+    app._on_key(SimpleNamespace(key="escape"))
+    assert not app.note_box.capturekeystrokes and plt.fignum_exists(app.fig.number)
+    assert read_review(tmp_path).set_index("id").loc[app.eid, "note"] == "duplicate of F003"
+    app._on_key(SimpleNamespace(key="escape"))                  # Esc otherwise closes the window
+    assert not plt.fignum_exists(app.fig.number)
+
+
+def test_review_app_relabels_the_kind(lab, tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+
+    from fridge_twin.labels.plots import _write_review, events, read_review
+    from fridge_twin.labels.review import ReviewApp, relabel_kinds
+
+    ev = events(lab)
+    kinds = relabel_kinds(ev)
+    assert {"top_up (hold)", "cold_fill (production)", "boiloff", "stall", "logbook_unmatched"} <= set(kinds)
+    assert set(ev.kind) <= set(kinds)                          # every event's own kind can be picked
+    _write_review(tmp_path, ev)
+    app = ReviewApp(lab, ev, tmp_path, ["F002", "F001"])
+    assert app.kind_radio.value_selected == "top_up (hold)"
+    app._kind_clicked("cold_fill (hold)")                       # the radio list calls this
+    assert read_review(tmp_path).set_index("id").loc["F002", "new_kind"] == "cold_fill (hold)"
+    app.verdict("ok")                                           # verdict keeps the relabel, moves on
+    assert app.eid == "F001" and app.kind_radio.value_selected == "cold_fill (hold)" and app.new_kind == ""
+    app.step(-1)
+    assert app.kind_radio.value_selected == "cold_fill (hold)" and "relabelled" in app.status.get_text()
+    app.set_kind("top_up (hold)")                               # its own kind again: relabel cleared
+    r = read_review(tmp_path).set_index("id")
+    assert r.loc["F002", "new_kind"] == "" and r.loc["F002", "verdict"] == "ok"
+    app.set_kind("stall")
+    _write_review(tmp_path, ev)                                 # regenerating keeps it
+    assert read_review(tmp_path).set_index("id").loc["F002", "new_kind"] == "stall"
+
+
+def test_window_save_kind(lab, tmp_path, monkeypatch):
+    from fridge_twin.labels import window
+    from fridge_twin.labels.plots import _write_review, events, read_review
+    monkeypatch.setattr(window, "build", lambda *a, **k: lab)
+    (tmp_path / "plots").mkdir()
+    _write_review(tmp_path / "plots", events(lab))
+    window.main(["F002", "--kind", "cold_fill (hold)", "--save", "--out", str(tmp_path)])
+    assert read_review(tmp_path / "plots").set_index("id").loc["F002", "new_kind"] == "cold_fill (hold)"
+    with pytest.raises(SystemExit):
+        window.main(["F002", "--kind", "nonsense", "--save", "--out", str(tmp_path)])
