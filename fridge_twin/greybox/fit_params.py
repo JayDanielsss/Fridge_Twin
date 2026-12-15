@@ -81,10 +81,9 @@ SPECS: tuple[Spec, ...] = (
     Spec("main_return_offset_slm", 0.7, 1.1, sigma=0.2, note="flowmeter zero offset (Jay: ~0.8-1 slm), kept narrow so it cannot absorb a flow misfit"),
     Spec("fridge_100_offset_torr", 0.0, 0.6, sigma=0.1),
     Spec("gas_leak_slm", 0.0, 0.3, start=0.03, sigma=0.1),
-    Spec("manifold_volume_l", 10.0, 2000.0, log=True),
-    Spec("recovery_cap_slm", 500.0, 5000.0, log=True),
-    Spec("recovery_p_c_psi", 0.2, 4.0, log=True),
-    Spec("manifold_offset_psi", -0.1, 0.1, sigma=0.05),
+    # The manifold (volume, recovery cap and knee, gauge offset) is not fitted: the first fit ran its volume and cap
+    # to their bounds while the manifold loss stayed flat (~6.4k), so the data do not identify them. They stay at the
+    # #40 follow-up priors (100 L, 1500 slm, 0.6 psi, 0 psi; Jay, 2026-12-15).
 )
 NAMES = tuple(s.name for s in SPECS)
 

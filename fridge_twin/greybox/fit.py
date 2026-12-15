@@ -14,8 +14,13 @@ multiplier is applied to every residual of the tier, so its square weights the l
    twin's wall temperature against the target Cernox while the nose is dry;
 3. tier 3 (x0.5): `lhe_drawn` per fill that lies wholly inside the window, against `lbl__fill_lhe_drawn_l`.
 
-A loose Gaussian prior on every parameter (fit_params.py) and a `soft_l1` loss (a few windows the physics cannot
-explain, e.g. E002's full nose, do not dominate) go to `scipy.optimize.least_squares` with bounds. Windows are
+Each term is normalised by its number of residuals over the window set (`Evaluator.norm`), so a term's share of the
+loss is its tier weight squared times its mean squared residual, whatever its length. Without this the per-minute
+terms (pressure, Main Return: one residual a minute) outweighed the crossings (a few per window) ~200 to 1 and the
+first fit traded crossing timing and nose level for pressure (Jay's order is the other way round). Every residual
+first goes through the soft_l1 transform (`soft`, scale `F_SCALE` in sigma units) so a few windows the physics cannot
+explain (e.g. E002's full nose) do not dominate; the normalised residuals and a loose Gaussian prior on every
+parameter (fit_params.py) then go to `scipy.optimize.least_squares` (linear loss) with bounds. Windows are
 spread over a process pool; the Jacobian is finite differences, one column per task. Only train rows are read.
 """
 
@@ -59,6 +64,13 @@ STATE_SOFT_L = 0.1            # softness of the state hinge (L)
 LOG_P_FLOOR_TORR = 0.1        # below this the pressure gauges are at their floor
 PENALTY = 10.0                # residual standing in for a rollout that failed or went non-finite
 ROLLOUT_STATE_TERMS = 3       # sensors
+F_SCALE = 2.0                 # soft_l1 scale, in sigma units
+
+
+def soft(r: np.ndarray, f: float = F_SCALE) -> np.ndarray:
+    """The soft_l1 pseudo-residual: its square is least_squares' soft_l1 rho, 2 f^2 (sqrt(1 + (r/f)^2) - 1)."""
+    r = np.asarray(r, float)
+    return np.sign(r) * f * np.sqrt(2.0 * (np.sqrt(1.0 + (r / f) ** 2) - 1.0))
 
 
 # ------------------------------------------------------------------ rollout
@@ -151,7 +163,7 @@ def window_terms(frame: pd.DataFrame, w: W.Window, params: GreyBoxParams, resist
         r = raw_terms(w, rollout(frame, w, params, resistors, cfg))
     except Exception:                                    # a parameter set the physics cannot run
         r = {k: np.full(n, PENALTY / TIER[k]) for k, n in term_lengths(w).items()}
-    return {k: np.nan_to_num(TIER[k] * r[k], nan=PENALTY, posinf=PENALTY, neginf=-PENALTY) for k in TERMS}
+    return {k: np.nan_to_num(TIER[k] * soft(r[k]), nan=PENALTY, posinf=PENALTY, neginf=-PENALTY) for k in TERMS}
 
 
 # ------------------------------------------------------------------ evaluation over windows (process pool)
@@ -177,6 +189,7 @@ class Evaluator:
 
     def __init__(self, frames, windows, base, resistors, cfg, workers: int = 1):
         self.windows, self.base = windows, base
+        self.norm = term_norms(windows)
         _set_context(frames, windows, base, resistors, cfg)
         self.workers = max(1, workers)
         self.pool = mp.get_context("fork").Pool(self.workers) if self.workers > 1 else None
@@ -197,9 +210,23 @@ class Evaluator:
         per = len(self.chunks)
         return [[t for chunk in res[j * per:(j + 1) * per] for t in chunk] for j in range(len(us))]
 
-    @staticmethod
-    def flatten(per_window: list[dict]) -> np.ndarray:
-        return np.concatenate([t[k] for t in per_window for k in TERMS])
+    def flatten(self, per_window: list[dict]) -> np.ndarray:
+        return np.concatenate([self.norm[k] * t[k] for t in per_window for k in TERMS])
+
+
+def term_norms(windows: list[W.Window]) -> dict[str, float]:
+    """Per-term factor sqrt(windows / residuals of the term): every term then weighs as if it had one residual per
+    window, so the tier weights alone set the order (crossings and nose first)."""
+    counts = {k: 0 for k in TERMS}
+    for w in windows:
+        for k, n in term_lengths(w).items():
+            counts[k] += n
+    return {k: math.sqrt(len(windows) / counts[k]) if counts[k] else 0.0 for k in TERMS}
+
+
+def balanced_loss(per_window: list[dict], norm: dict[str, float]) -> dict[str, float]:
+    """Each term's share of the normalised loss (what the optimiser sees, the prior excluded)."""
+    return {k: float(norm[k] ** 2 * sum(np.sum(t[k] ** 2) for t in per_window)) for k in TERMS}
 
 
 def chi2_table(per_window: list[dict]) -> pd.DataFrame:
@@ -210,8 +237,9 @@ def chi2_table(per_window: list[dict]) -> pd.DataFrame:
 # ------------------------------------------------------------------ optimiser
 
 
-def optimise(ev: Evaluator, u0: np.ndarray, u_prior: np.ndarray, max_nfev: int, f_scale: float = 2.0, verbose: int = 1):
-    """`least_squares` (trf, soft_l1) over the windows plus the loose prior; the Jacobian by forward differences."""
+def optimise(ev: Evaluator, u0: np.ndarray, u_prior: np.ndarray, max_nfev: int, verbose: int = 1):
+    """`least_squares` (trf, linear loss on the soft_l1 pseudo-residuals) over the normalised windows plus the loose
+    prior; the Jacobian by forward differences."""
     lo, hi = fp.bounds_u()
     steps = np.array([s.u_step for s in fp.SPECS])
 
@@ -234,7 +262,7 @@ def optimise(ev: Evaluator, u0: np.ndarray, u_prior: np.ndarray, max_nfev: int, 
             cols.append((rj - r0) / (sgn * steps[j]))
         return np.column_stack(cols)
 
-    return least_squares(resid, u0, jac=jac, bounds=(lo, hi), method="trf", loss="soft_l1", f_scale=f_scale,
+    return least_squares(resid, u0, jac=jac, bounds=(lo, hi), method="trf", loss="linear",
                          x_scale="jac", max_nfev=max_nfev, ftol=1e-4, xtol=1e-6, gtol=1e-6, verbose=verbose)
 
 
@@ -324,6 +352,7 @@ def run_fit(dataset: Path, out: Path, constants: Path, resistors_path: Path | No
             "wall_time_s": round(time.time() - t_start, 1),
             "loss_prior": {k: float(chi2_table(pre)[k].sum()) for k in TERMS},
             "loss_fit": {k: float(chi2_table(post)[k].sum()) for k in TERMS},
+            "balanced_loss_prior": balanced_loss(pre, ev.norm), "balanced_loss_fit": balanced_loss(post, ev.norm),
             "at_bound": [r["parameter"] for r in table.to_dict("records") if r["at_bound"]]}
     if write_params:
         save_params(fitted, out / "params.json", meta)

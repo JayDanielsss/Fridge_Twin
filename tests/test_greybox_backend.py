@@ -105,6 +105,9 @@ def test_reset_column_from_the_nose_level_or_the_highest_wet_resistor():
     assert b.v_col_l == pytest.approx(column.MARK_VOLUME_L["heat_ex_bottom"], rel=1e-6)
     b.reset(episode(frame(obs__nose_lhe_pct=100.0, obs__heat_ex_bottom_ohm=1450.0, obs__heat_ex_top_ohm=1450.0)))
     assert b.v_col_l == pytest.approx(column.MARK_VOLUME_L["heat_ex_top"], rel=1e-6)
+    b.reset(episode(frame(obs__nose_lhe_pct=100.0, obs__ann_plate_top_ohm=1240.0, obs__heat_ex_bottom_ohm=1190.0,
+                          obs__heat_ex_top_ohm=1402.0)))
+    assert b.v_col_l == pytest.approx(2.4, rel=1e-6)          # a lone wet Heat-Ex Top (E012's first minute) is no liquid
     assert b.state.m_sep == pytest.approx(GreyBoxParams().sep_max_kg)
 
 

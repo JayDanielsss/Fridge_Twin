@@ -58,7 +58,9 @@ def wet_threshold_ohm(t_bath: float) -> float:
 
 def reset_column_l(obs: dict[str, float], t_bath: float, p: GreyBoxParams) -> float:
     """Column volume from the first minute: from the nose % below 100 %; at 100 % the Confluence volume of the
-    highest wet resistor (Ann-Plate Top, Heat-Ex Bottom, Heat-Ex Top), at least the probe top. Separator and Baffle
+    highest wet resistor (Ann-Plate Top, Heat-Ex Bottom, Heat-Ex Top), at least the probe top. The column is one
+    connected liquid, so a resistor only counts while every one below it is wet too: a lone Heat-Ex Top reading over
+    its threshold (E012 starts at 1401.6 ohm with Heat-Ex Bottom dry) is a warm spike, not liquid. Separator and Baffle
     sensors are not used: they cool on every cold fill without liquid (#5)."""
     nose = obs.get("obs__nose_lhe_pct", math.nan)
     if not math.isnan(nose) and nose < 100.0:
@@ -69,8 +71,9 @@ def reset_column_l(obs: dict[str, float], t_bath: float, p: GreyBoxParams) -> fl
                             ("heat_ex_bottom", "obs__heat_ex_bottom_ohm", thr),
                             ("heat_ex_top", "obs__heat_ex_top_ohm", HEATEX_TOP_WET_OHM)):
         r = obs.get(ch, math.nan)
-        if not math.isnan(r) and r >= limit:
-            v = max(v, column.MARK_VOLUME_L[name])
+        if math.isnan(r) or r < limit:
+            break
+        v = max(v, column.MARK_VOLUME_L[name])
     return v
 
 

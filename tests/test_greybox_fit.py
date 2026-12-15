@@ -251,3 +251,38 @@ def test_the_fit_writes_params_and_log_and_is_reproducible(tmp_path):
     log = pd.read_csv(tmp_path / "out0" / "fit_log.csv")
     assert {"prior__state", "fit__state", "prior__lhe", "fit__lhe", "window"} <= set(log.columns)
     assert len(log) == meta["windows"] >= 1
+
+
+# --------------------------------------------------------------------------- loss balance (second pass)
+
+def test_soft_matches_least_squares_soft_l1_rho():
+    from fridge_twin.greybox.fit import soft
+    r = np.array([-10.0, -1.0, 0.0, 0.5, 3.0, 40.0])
+    f = 2.0
+    rho = 2 * f ** 2 * (np.sqrt(1 + (r / f) ** 2) - 1)
+    np.testing.assert_allclose(soft(r, f) ** 2, rho, rtol=1e-12)
+    assert np.all(np.sign(soft(r, f)) == np.sign(r))
+
+
+def test_term_norms_weigh_every_term_as_one_residual_per_window():
+    from fridge_twin.greybox import fit as F
+    class Fake:
+        def __init__(self, n):
+            self.n = n
+    lengths = [{"state": 360, "cross": 2, "nose": 120, "logp": 120, "main": 120, "manifold": 0, "wall_t": 0, "lhe": 1},
+               {"state": 360, "cross": 0, "nose": 100, "logp": 120, "main": 120, "manifold": 0, "wall_t": 10, "lhe": 0}]
+    orig = F.term_lengths
+    try:
+        F.term_lengths = lambda w: lengths[w.n]
+        norm = F.term_norms([Fake(0), Fake(1)])
+    finally:
+        F.term_lengths = orig
+    assert norm["logp"] ** 2 * 240 == pytest.approx(2.0)      # n windows' worth, whatever the length
+    assert norm["cross"] ** 2 * 2 == pytest.approx(2.0)
+    assert norm["manifold"] == 0.0                             # a term with no residuals weighs nothing
+
+
+def test_manifold_parameters_are_not_fitted():
+    from fridge_twin.greybox import fit_params as fp
+    names = {s.name for s in fp.SPECS}
+    assert not names & {"manifold_volume_l", "recovery_cap_slm", "recovery_p_c_psi", "manifold_offset_psi"}
