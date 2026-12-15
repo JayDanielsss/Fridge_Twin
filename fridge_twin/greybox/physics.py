@@ -215,6 +215,7 @@ class _Acc:
     f_sep: float = 0.0
     relief: float = 0.0
     wall_boil: float = 0.0
+    leak: float = 0.0
 
 
 def substep(s: State, th_rv: float, th_bv: float, th_gvb: float, d: Drive, dt: float, p: GreyBoxParams,
@@ -362,7 +363,9 @@ def _dry_column(s: State, m_liq: float, m_vap: float, th_gvb: float, d: Drive, d
     s.t_wall, boiled, _ = wall.exchange(s.t_wall, p.sep_temp_k, q_in, liquid, dt, p)
     acc.wall_boil += boiled
     s_eff = pumping_speed_m3s(th_gvb, dry_pressure_torr(s.m_gas, s.t_wall, p), d.pump_on, p)
-    gas, pumped = wall.dry_gas_step(s.m_gas, m_vap + boiled / dt, s.t_wall, s_eff, dt, p)
+    leak = p.gas_leak_slm * helium.RHO_STP_G_L / 60.0 / 1000.0             # kg/s, a small source (#41)
+    acc.leak += leak * dt
+    gas, pumped = wall.dry_gas_step(s.m_gas, m_vap + boiled / dt + leak, s.t_wall, s_eff, dt, p)
     gas_max = wall.holdup_kg(p.relief_torr, s.t_wall, p)
     if gas > gas_max:                                      # the relief vents what the pumps cannot take
         acc.relief += gas - gas_max
@@ -388,6 +391,6 @@ def advance_minute(state: State, d: Drive, p: GreyBoxParams) -> MinuteResult:
         v_sub.append(column_volume_l(s))
     return MinuteResult(state=s, p_sub_torr=p_sub, v_sub_l=v_sub, main_return_slm=slm(acc.main / 60.0),
                         separator_return_slm=acc.f_sep / 60.0, q_leak_w=acc.q / 60.0, s_eff_lmin=acc.s_eff / 60.0,
-                        valve_dp_torr=acc.dp / 60.0 / PA, magnet_out_kg=acc.magnet, main_pumped_kg=acc.main,
+                        valve_dp_torr=acc.dp / 60.0 / PA, magnet_out_kg=acc.magnet + acc.leak, main_pumped_kg=acc.main,
                         separator_gas_kg=acc.sep_gas, run_kg=acc.run, bypass_kg=acc.byp, relief_kg=acc.relief,
                         wall_boil_kg=acc.wall_boil)

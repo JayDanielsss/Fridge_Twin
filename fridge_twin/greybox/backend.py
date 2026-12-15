@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..dataset.vapour import T_MAX, T_MIN, its90_t
 from ..env.backend import StepInput, StepOutput
+from ..dataset.adapter import FRIDGE_100_SWITCH_TORR
 from ..env.core import fridge_pressure_torr as recorded_fridge_pressure
 from ..env.episodes import OBS_CHANNELS, Episode
 from ..labels.wet import HX_BOT_THRESHOLD
@@ -73,6 +74,14 @@ def reset_column_l(obs: dict[str, float], t_bath: float, p: GreyBoxParams) -> fl
     return v
 
 
+def true_pressure_torr(obs: dict[str, float], p: GreyBoxParams) -> float:
+    """The recorded fridge pressure with Fridge/100's zero offset taken off (the twin adds it back to that channel)."""
+    p100 = obs.get("obs__fridge_100_torr", math.nan)
+    if not math.isnan(p100) and p100 < FRIDGE_100_SWITCH_TORR:
+        return max(p100 - p.fridge_100_offset_torr, 0.0)
+    return recorded_fridge_pressure(obs)
+
+
 def _nan0(v) -> float:
     return 0.0 if v is None or math.isnan(v) else float(v)
 
@@ -102,9 +111,9 @@ class GreyBoxBackend:
         p = self.params
         self.episode = episode
         obs = episode.obs_at(0)
-        t = float(its90_t(recorded_fridge_pressure(obs)))
+        pf = true_pressure_torr(obs, p)
+        t = float(its90_t(pf))
         if math.isnan(t):
-            pf = recorded_fridge_pressure(obs)
             t = DEFAULT_T_BATH_K if math.isnan(pf) else (T_MAX if pf > 100.0 else T_MIN)
         v = reset_column_l(obs, t, p)
         m_col = v * 1e-3 * helium.rho_l(t)
@@ -114,7 +123,7 @@ class GreyBoxBackend:
             m_col = 0.0                                   # fridge gas at the recorded pressure and T_wall
             t_apt = wall.ann_plate_top_dry_t_k(obs.get("obs__ann_plate_top_ohm", math.nan))
             t_wall = t if math.isnan(t_apt) else t_apt
-            m_gas = wall.holdup_kg(_nan0(recorded_fridge_pressure(obs)), t_wall, p)
+            m_gas = wall.holdup_kg(_nan0(pf), t_wall, p)
         self.state = State(m_sep=p.sep_max_kg, m_col=m_col, t_bath=t, m_gas=m_gas,
                            f_sep=_nan0(obs.get("obs__separator_return_slm")), t_wall=t_wall)
         self.valves = {"rv": _nan0(obs.get("act__rv_pos_turns")), "bv": _nan0(obs.get("act__bv_pos_turns")),
@@ -150,9 +159,10 @@ class GreyBoxBackend:
             "act__gvb_pos_turns": inp.valves_mean["gvb"],
             "obs__nose_lhe_pct": sum(nose_pct(v, p) for v in r.v_sub_l) / n,
             "obs__fridge_1000_torr": r.p_mean_torr,
-            "obs__fridge_100_torr": sum(min(x, FRIDGE_100_PIN_TORR) for x in r.p_sub_torr) / n,
+            "obs__fridge_100_torr": sum(min(x + p.fridge_100_offset_torr, FRIDGE_100_PIN_TORR)
+                                        for x in r.p_sub_torr) / n,
             "obs__separator_return_slm": r.separator_return_slm,
-            "obs__main_return_slm": r.main_return_slm,
+            "obs__main_return_slm": r.main_return_slm + (p.main_return_offset_slm if d.pump_on else 0.0),
         })
         obs.update(self.returns.step(r.main_return_slm, r.separator_return_slm, recorded, mag, inp.step))
         s = r.state

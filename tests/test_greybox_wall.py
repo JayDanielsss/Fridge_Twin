@@ -181,7 +181,7 @@ def test_reset_wall_from_the_bath_when_wet_and_from_ann_plate_top_when_dry():
     b.reset(episode(frame(obs__nose_lhe_pct=0.0, obs__ann_plate_top_ohm=1037.0, obs__fridge_1000_torr=0.5,
                           obs__fridge_100_torr=0.5)))
     assert b.state.t_wall == pytest.approx(40.0, rel=1e-6)
-    assert fridge_pressure_torr(b.state, b.params) == pytest.approx(0.5, rel=1e-6)
+    assert fridge_pressure_torr(b.state, b.params) == pytest.approx(0.5 - b.params.fridge_100_offset_torr, rel=1e-6)
 
 
 def test_ann_plate_top_dry_curve_is_monotone():
