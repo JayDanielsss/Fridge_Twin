@@ -14,6 +14,9 @@ Per row (verdict first, then the corrections):
     new_kind               relabel (`review` = relabelled): a fill kind ("cold_fill (hold)") sets type and mode; across
                      families the event moves table (fill <-> non-fill <-> boil-off; a mention becomes a new event)
     ok, nothing else       `review` = ok
+Then the reviewed times win: an unreviewed event that shares a minute with a corrected or relabelled event of the same
+table is trimmed back to the minutes around it, or dropped if it lies inside it (`review` = trimmed, logged as
+`trimmed` with what happened). Two reviewed events that overlap are left as they are and logged (`not_applied`).
 A fill reviewed as ok, corrected or relabelled gets confidence `reviewed`. Ids never change: a relabelled event keeps
 its detector id (so N001 can be a fill), which is what review.csv and the plots refer to. Rows that cannot be applied
 (orphans, no live event with that id and start, a bad time or kind) are logged as `not_applied`, never dropped.
@@ -38,7 +41,7 @@ ID_COL = {"fill": "fill_id", "non_fill": "non_fill_id", "boiloff": "boiloff_id",
 LOG_COLUMNS = ["id", "load", "kind", "start", "end", "verdict", "action", "new_kind", "new_start", "new_end",
                "note", "detail"]
 # actions, in report order
-ACTIONS = ("excluded", "relabelled", "corrected", "ok", "unsure", "wrong", "not_applied", "outside_loads")
+ACTIONS = ("excluded", "relabelled", "corrected", "trimmed", "ok", "unsure", "wrong", "not_applied", "outside_loads")
 FLAGGED = ("unsure", "wrong")
 
 
@@ -199,6 +202,8 @@ def apply_review(t: Tables, review: pd.DataFrame, loads: pd.DataFrame | None = N
         setattr(out, name, getattr(out, name).drop(index=idxs))
     for fam, idx, new_kind, start, end, r in moves:
         _move(out, t, fam, idx, new_kind, start, end, r, loads)
+    for fam in ("fill", "non_fill", "boiloff"):
+        log += _trim_overlaps(out, fam)
 
     out.fills.loc[out.fills.review.isin(["ok", "corrected", "relabelled"]), "confidence"] = "reviewed"
     for name in ("fills", "non_fills", "boiloff"):
@@ -206,6 +211,42 @@ def apply_review(t: Tables, review: pd.DataFrame, loads: pd.DataFrame | None = N
         setattr(out, name, df)
     out.mentions = out.mentions.reset_index(drop=True)
     return out, pd.DataFrame(log, columns=LOG_COLUMNS)
+
+
+CHANGED = ("corrected", "relabelled")
+
+
+def _trim_overlaps(out: Tables, fam: str) -> list[dict]:
+    """Let corrected / relabelled events win over the unreviewed events of their table that share a minute with
+    them: trim the neighbour to the minutes before (or after) the reviewed interval, or drop it if nothing is left.
+    Returns log rows. Overlaps between two reviewed events are logged, not resolved."""
+    name = {"fill": "fills", "non_fill": "non_fills", "boiloff": "boiloff"}[fam]
+    df, idc = getattr(out, name), ID_COL[fam]
+    kind_of = lambda r: f"{r['type']} ({r['mode']})" if fam == "fill" else ("boiloff" if fam == "boiloff" else r["kind"])  # noqa: E731
+    log, drop = [], []
+    for i in df.index[df.review.isin(CHANGED)]:
+        a, b = df.at[i, "start"], df.at[i, "end"]
+        for j in df.index[(df.index != i) & (df.start <= b) & (df.end >= a)]:
+            if j in drop:
+                continue
+            n = df.loc[j]
+            row = dict(id=n[idc], load=n["load"], kind=kind_of(n), start=_s(n.start), end=_s(n.end), verdict="",
+                       new_kind="", note="")
+            if n.review in CHANGED + ("ok",):
+                log.append(row | dict(action="not_applied", new_start="", new_end="",
+                                      detail=f"overlaps reviewed {df.at[i, idc]} ({_s(a)}-{_s(b)[-5:]}); both reviewed, left as is"))
+                continue
+            s, e = (n.start, min(n.end, a - MIN)) if n.start < a else (b + MIN, n.end)
+            why = f"overlapped reviewed {df.at[i, idc]} ({_s(a)}-{_s(b)[-5:]})"
+            if s > e:
+                drop.append(j)
+                log.append(row | dict(action="trimmed", new_start="", new_end="", detail=f"dropped: inside {why[11:]}"))
+                continue
+            _retime(df, fam, j, s, e)
+            df.at[j, "review"] = "trimmed"
+            log.append(row | dict(action="trimmed", new_start=_s(s), new_end=_s(e), detail=f"trimmed to {_s(s)}-{_s(e)[-5:]}: {why}"))
+    setattr(out, name, df.drop(index=drop))
+    return log
 
 
 def _table(t: Tables, fam: str) -> pd.DataFrame:
@@ -306,7 +347,7 @@ def remeasure(t: Tables, frame: pd.DataFrame, p) -> Tables:
     f["hx_bot_wet_margin"] = f["hx_bot"] - hx_bot_threshold(bath_t(f), p.wet_ohm)
     nose = valid_nose(f, p)
     t = replace(t, fills=t.fills.copy(), non_fills=t.non_fills.copy(), boiloff=t.boiloff.copy())
-    changed = ("corrected", "relabelled")
+    changed = CHANGED + ("trimmed",)
 
     for i in t.fills.index[t.fills.review.isin(changed)]:
         r = t.fills.loc[i]

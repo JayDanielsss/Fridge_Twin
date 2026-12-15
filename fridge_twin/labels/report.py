@@ -191,6 +191,8 @@ REVIEW_ACTION_NOTES = {
                 "`excluded_by_review` and is no longer asked about)",
     "relabelled": "kind changed (and the times, if given); moved to another table when the family changed",
     "corrected": "start and/or end replaced",
+    "trimmed": "not reviewed, but shared minutes with a corrected or relabelled event: trimmed to the minutes around "
+               "it, or dropped if inside it (the reviewed times win)",
     "ok": "confirmed as labelled",
     "unsure": "nothing applied; kept and listed under needs human confirmation",
     "wrong": "marked wrong with no corrected time or kind: ambiguous, so nothing applied; kept and listed under "
@@ -214,7 +216,7 @@ def _review_section(lab: Labels, review_path: Path | None) -> str:
     out.append(md_table(pd.DataFrame([dict(action=a, rows=int(counts.get(a, 0)), meaning=REVIEW_ACTION_NOTES[a])
                                       for a in ACTIONS])))
     out.append(_before_after(lab))
-    ch = log[log.action.isin(["relabelled", "corrected"])]
+    ch = log[log.action.isin(["relabelled", "corrected", "trimmed"])]
     out.append(f"### Corrections ({len(ch)})\n")
     if len(ch):
         out.append(md_table(pd.DataFrame(dict(
@@ -222,7 +224,7 @@ def _review_section(lab: Labels, review_path: Path | None) -> str:
             old=ch.kind + " " + ch.start + "-" + ch.end.str[-5:],
             new=[f"{k or kind} {s or a}-{(e or b)[-5:]}" for k, kind, s, a, e, b in
                  zip(ch.new_kind, ch.kind, ch.new_start, ch.start, ch.new_end, ch.end)],
-            note=ch.note))))
+            note=[n or (d if a == "trimmed" else "") for n, d, a in zip(ch.note, ch.detail, ch.action)]))))
     ov = _overlaps(lab)
     out.append(f"### Reviewed events that now overlap another event ({len(ov)})\n")
     out.append(md_table(ov, empty="_none_\n") + ("\nA corrected time can run into a neighbouring event; check these.\n"

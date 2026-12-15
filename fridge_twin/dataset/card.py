@@ -173,7 +173,7 @@ def _missing(d: pd.DataFrame, columns: pd.DataFrame) -> pd.DataFrame:
 
 def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns: pd.DataFrame, out: Path,
                argv, params, data_root: Path, label_params: dict | None = None,
-               rag_asked: pd.DataFrame | None = None) -> Path:
+               rag_asked: pd.DataFrame | None = None, review_path: Path | None = None) -> Path:
     d = pd.concat(frames.values()).sort_index()
     loads = _per_load(d)
     conf = (d.groupby("ctx__load").ctx__temp_setpoint_conf.value_counts(normalize=True).mul(100).round(1)
@@ -187,6 +187,9 @@ def write_card(frames: dict[str, pd.DataFrame], segments: pd.DataFrame, columns:
         f"Generated {datetime.now():%Y-%m-%d %H:%M} by `python -m fridge_twin.dataset {' '.join(argv or [])}` "
         f"from `{data_root}` (read-only). Times are US Central on a 1-minute grid; every minute of each load "
         "is a row, gaps are NaN.\n",
+        (f"Labels: #1 with the human review `{review_path}` applied (as `python -m fridge_twin.labels`).\n"
+         if review_path is not None else
+         "Labels: #1 detector labels, **no human review applied** (`--no-review`, or no review.csv found).\n"),
         "Split (fixed, never by time): **train** = L06 + L07, **test** = L08. Filter with `lbl__mode` and "
         "`lbl__episode_id`. Column groups: `act__` actions, `ctx__` replayed context, `der__` derived (never an observation), `obs__` candidate "
         "observations, `phys__` physics observables (not agent observations in phase 1), `lbl__` labels.\n",
