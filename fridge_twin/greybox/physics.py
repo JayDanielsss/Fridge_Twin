@@ -233,7 +233,8 @@ def substep(s: State, th_rv: float, th_bv: float, th_gvb: float, d: Drive, dt: f
 
     # valves: desired flows, then limited by the separator's liquid and the room left in the shell
     dp = valve_drop_pa(d.magnet_return_torr, p_fridge, v_col, p)
-    run_f, w_gas = wall.run_density_factor(s.t_wall, d.magnet_return_torr - p.du_torr, p)  # vapour lock (#39)
+    run_f, w_gas = (1.0, 0.0) if wet else wall.run_density_factor(s.t_wall, d.magnet_return_torr - p.du_torr, p)
+                                                           # vapour lock on a dry, warm coil (#39)
     m_rv = m_bv = 0.0
     if dp > 0.0:
         q = math.sqrt(helium.rho_l(p.sep_temp_k) * dp)
@@ -281,11 +282,7 @@ def _column(s: State, m_rv: float, m_bv: float, th_gvb: float, d: Drive, dt: flo
         return _dry_column(s, m_rl + m_bv, m_vap, th_gvb, d, dt, p, acc)
 
     t = s.t_bath
-    # the wall sits in the bath: what it boils off enters the bath as latent heat, so it leaves through the pumps
-    liquid = s.m_col + (m_rl + m_bv) * dt
-    s.t_wall, boiled = wall.exchange(s.t_wall, t, -wall.gas_cooling_w(m_vap, s.t_wall, p), liquid, dt, p)
-    acc.wall_boil += boiled
-    arriving = (m_rv + m_bv) * dt                          # run-valve vapour condenses into the bath (rare: wet, warm)
+    arriving = (m_rv + m_bv) * dt                          # (no run-valve vapour when wet: m_vap = 0)
     p_liq = (d.magnet_return_torr - p.du_torr) * PA
     t_rv = p.sep_temp_k - p.hx_effectiveness * (p.sep_temp_k - t)
     h_rv = arriving_enthalpy_j_kg(t_rv, p_liq) if m_rl > 0 else 0.0
@@ -296,11 +293,23 @@ def _column(s: State, m_rv: float, m_bv: float, th_gvb: float, d: Drive, dt: flo
 
     hl = helium.h_l(t) * 1000.0
     lat = helium.latent(t) * 1000.0
+    m0 = mp(t)
+    # the wall (#39): the environmental load lands on it; the wetted share f goes straight into the liquid, the dry
+    # share heats the wall node, which gives it to the liquid at the meniscus (g_bath) and to the exhaust leaving the
+    # bath (a weak gas exchange). Arriving liquid boils on a wall warmer than itself; that boil-off enters the bath
+    # as latent heat, so it leaves through the pumps.
+    f_wet = min(column.height_in(v_col) / p.wall_wet_height_in, 1.0)
+    q_env = heat_leak_w(v_col, p)
+    g_exh = p.wall_gas_effectiveness * m0 * wall.CP_GAS_J_KG_K if s.t_wall > t else 0.0
+    g = p.wall_g_bath_w_k + g_exh
+    t_arr = t_rv if m_rl >= m_bv else p.sep_temp_k
+    s.t_wall, boiled, q_g = wall.exchange(s.t_wall, t_arr, (1.0 - f_wet) * q_env, (m_rl + m_bv) * dt, dt, p, g, t)
+    acc.wall_boil += boiled
+    q_wall = q_g * p.wall_g_bath_w_k / g if g > 0.0 else 0.0
     # heat capacity: liquid, a floor, and the vapour holdup (warming the bath evaporates liquid into the gas volume)
     dhold = wall.holdup_kg(helium.dpsat_dt_torr(t), s.t_wall, p)
     c = s.m_col * helium.c_l(t) * 1000.0 + p.bath_c_min_j_per_k + lat * dhold
-    m0 = mp(t)
-    q = (heat_leak_w(v_col, p) + m_rl * (h_rv - hl) + m_bv * (h_bv - hl)
+    q = (f_wet * q_env + q_wall + m_rl * (h_rv - hl) + m_bv * (h_bv - hl)
          + m_vap * wall.boil_energy_j_kg(s.t_wall, t) + boiled * lat / dt)
     f = (q - m0 * lat) / c
     dmp = (mp(t + 1e-3) - m0) / 1e-3
@@ -315,6 +324,8 @@ def _column(s: State, m_rv: float, m_bv: float, th_gvb: float, d: Drive, dt: flo
 
     pumped = mp(s.t_bath) * dt
     gas = wall.holdup_kg(helium.p_sat_torr(s.t_bath), s.t_wall, p)
+    if d.pump_on and gas < s.m_gas:                        # vapour the space no longer holds goes to the pumps, not
+        pumped += s.m_gas - gas                            # back into the liquid: no rise with the valves shut
     total = s.m_col + arriving + s.m_gas                   # what the column and the gas hold before the outflows
     m_col = total - pumped - vent - gas
     if m_col > p.wet_threshold_kg:
@@ -322,10 +333,14 @@ def _column(s: State, m_rv: float, m_bv: float, th_gvb: float, d: Drive, dt: flo
         acc.relief += vent
         return pumped
     # the column runs dry: the vapour above it becomes the dry gas (same mass, so the same pressure); a remainder
-    # evaporates into it, a deficit (pumped more than there was) comes off the outflows, then the gas
+    # boils off through the pumps (into the gas with them off), a deficit (pumped more than there was) comes off the
+    # outflows, then the gas
     s.m_col = 0.0
     if m_col >= 0.0:
-        gas += m_col
+        if d.pump_on:
+            pumped += m_col
+        else:
+            gas += m_col
     else:
         short = -m_col
         cut = min(pumped, short)
@@ -343,8 +358,8 @@ def _dry_column(s: State, m_liq: float, m_vap: float, th_gvb: float, d: Drive, d
     """Dry column: arriving liquid (`m_liq`, kg/s) first boils on the warm wall; only what is left collects. The
     boiled gas and the run valve's vapour (`m_vap`) feed the fridge gas at T_wall, which the pumps take."""
     liquid = s.m_col + m_liq * dt                          # a sub-threshold remainder still sits on the wall
-    q_in = p.wall_leak_w - wall.gas_cooling_w(m_vap, s.t_wall, p)
-    s.t_wall, boiled = wall.exchange(s.t_wall, p.sep_temp_k, q_in, liquid, dt, p)
+    q_in = heat_leak_w(0.0, p) - wall.gas_cooling_w(m_vap, s.t_wall, p)   # the whole environmental load
+    s.t_wall, boiled, _ = wall.exchange(s.t_wall, p.sep_temp_k, q_in, liquid, dt, p)
     acc.wall_boil += boiled
     s_eff = pumping_speed_m3s(th_gvb, dry_pressure_torr(s.m_gas, s.t_wall, p), d.pump_on, p)
     gas, pumped = wall.dry_gas_step(s.m_gas, m_vap + boiled / dt, s.t_wall, s_eff, dt, p)

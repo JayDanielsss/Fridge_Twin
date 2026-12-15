@@ -112,8 +112,9 @@ def test_wet_pressure_stays_on_the_curve_through_a_fill():
 
 
 def test_hold_with_the_gv_bypass_open_cools_to_about_1_3_k_and_pumps_a_few_slm():
-    """ASME paper: ~4 slm at 1.36 Torr with the valves shut and the GV bypass open (baseline ~0.2 W)."""
-    s, out = run(hold_state(v_col_l=1.5, t_bath=2.0), [drive(gvb=0.238)] * 180)
+    """ASME paper: ~4 slm at 1.36 Torr with the valves shut and the GV bypass open (baseline ~0.2 W). The column
+    stands above Heat-Ex Top, so all of the load reaches the liquid (#39: a part-full nose passes less of it)."""
+    s, out = run(hold_state(v_col_l=6.5, t_bath=2.0), [drive(gvb=0.238)] * 180)
     assert 1.1 < s.t_bath < 1.6
     assert 2.0 < out[-1].main_return_slm < 7.0
 

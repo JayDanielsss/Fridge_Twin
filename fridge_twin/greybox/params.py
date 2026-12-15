@@ -57,18 +57,15 @@ class GreyBoxParams:
     sep_liquid_height_in: float = 34.4      # liquid head source: the separator bottom mark (column.MARKS)
 
     # ---------------------------------------------------------------- bath energy
-    q0_w: float = 0.6                       # Q_leak = Q0 + Q1 (1 - V/V_full): Q0 is the leak into a column at or
-                                            # above V_full. train hold minutes (valves shut): with the nose at 100 %
-                                            # Main Return is ~10 slm at 2.6 Torr (~0.55 W) and ~8 slm at 4.0 K
-                                            # (~0.5 W); with the nose at 10-90 % it is 3.6 slm at 1.33 K and 2.8 slm
-                                            # at 4.0 K (~0.2 W, the ASME paper's baseline). So the leak into the
-                                            # liquid grows with the wetted height (heat entering through wetted wall).
-    q1_w: float = -0.4                      # hence Q1 < 0: Q = 0.2 W for a near-empty nose, 0.6 W from Heat-Ex Bottom
-                                            # up. The design assumed Q1 >= 0; the data say the opposite sign, so the
-                                            # constraint is Q0 >= 0 and Q0 + Q1 >= 0 (Q never negative). Fitted in #41.
+    q0_w: float = 0.2                       # Q_leak = Q0 + Q1 (1 - V/V_full): the environmental load into the wall
+                                            # node (#39), which passes it to the liquid through the wetted wall.
+                                            # Jay, 2026-12-14 (spec "Decisions after #37"): fixed at the ASME paper's
+                                            # ~0.2 W (4 slm at 1.36 Torr); the fridge space is insulated, heat lost is
+                                            # ignored. The level dependence of hold Main Return is the wall node's.
+    q1_w: float = 0.0                       # no level term (Jay, as above); kept so #41 can test one. Q0 + Q1 >= 0.
     v_full_l: float = 4.4                   # V_full in Q1 (1 - V/V_full): the Heat-Ex Bottom volume (spec)
     bath_c_min_j_per_k: float = 0.5         # floor on the bath heat capacity when nearly dry (keeps the implicit
-                                            # temperature update well posed); placeholder until the wall node (#39)
+                                            # temperature update well posed)
     wet_threshold_kg: float = 1.0e-5        # column wet above this liquid mass (~0.07 cm3)
 
     # ---------------------------------------------------------------- pumping (GV bypass -> Roots stack, boosters off)
@@ -92,27 +89,36 @@ class GreyBoxParams:
                                             # caps the fridge pressure when the pumps cannot take the boil-off (#39)
 
     # ---------------------------------------------------------------- wall node (#39): nose, HX tubing, lower shell
-    wall_k3_j_k4: float = 3.0e-3            # C_wall = k3 T^3 + k1 T. train: F001 (cold fill, Jun 6 20:11-20:16) pumped
+    wall_k3_j_k4: float = 2.0e-3            # C_wall = k3 T^3 + k1 T. train: F001 (cold fill, Jun 6 20:11-20:16) pumped
                                             # ~73 g through Main Return before liquid reached Ann-Plate Top; at
                                             # ~210 J/g (boil + warm the vapour to ~40 K) that is ~15 kJ, the enthalpy
-                                            # k3 T^4/4 of a wall at ~70 K (Ann-Plate Top 1022 ohm) for k3 ~ 2.5e-3.
-                                            # Also gives F041's ~10 min cooldown from 38 K (Cernox) at rv 2 turns.
+                                            # k3 T^4/4 of a ~70 K wall for k3 ~ 2.5e-3. After B03 (Jun 15 18:38, valves
+                                            # shut, nose dry) the Cernox warms 45.9 -> 50.5 K in 50 min: with the
+                                            # 0.2 W load that is k3 ~ 1.2e-3. 2e-3 sits between.
     wall_k1_j_k2: float = 0.0               # linear term, for warm starts if T^3 alone cannot cover them (spec); off
-    wall_h_w_k: float = 20.0                # h_wall: film boiling of liquid on the warm wall. Big enough that a 3-turn
-                                            # bypass (~1 g/s) boils away until the wall is within ~2 K of the liquid
-                                            # (h > m c_p): no liquid collects on a warm wall (spec); ~0.02 W/(cm2 K)
-                                            # film boiling over ~1000 cm2 of nose and HX
-    wall_leak_w: float = 0.5                # heat into the dry wall. train: after B03 (Jun 15 18:38, valves shut,
-                                            # nose dry) the Cernox warms 45.9 -> 50.5 K in 50 min: C(48 K) dT/dt with
-                                            # k3 = 3e-3 is ~0.5 W. While wet the bath's Q_leak applies instead.
-    wall_gas_effectiveness: float = 0.2     # share of its boil-and-warm capacity the run valve's vapour takes from the
-                                            # wall. train: F042 (Jun 15 19:00, rv 1 turn, ~50 K, a few slm) left the
-                                            # Cernox flat for 30 min (cooling <= the 0.5 W leak), while F041 (rv 2
-                                            # turns, ~28 slm, 38 K) cooled the wall in ~10 min: ~0.2 fits both, and
-                                            # keeps E001's 11 h of vapour cooling (rv 0.3-0.85 turns) from filling.
+    wall_h_w_k: float = 20.0                # h_wall: film boiling of arriving liquid on the warm wall. Big enough that
+                                            # a 3-turn bypass (~1 g/s) boils away until the wall is within ~2 K of the
+                                            # liquid (h > m c_p): no liquid collects on a warm wall (spec);
+                                            # ~0.02 W/(cm2 K) film boiling over ~1000 cm2 of nose and HX
+    wall_wet_height_in: float = 29.8        # the wall node spans the column up to Heat-Ex Top (column.MARKS): the
+                                            # wetted fraction f = height / this takes the share f of the load straight
+                                            # into the liquid; the dry share (1 - f) heats the wall node. The ELOG hold
+                                            # boil-off steps (0.75 / 0.4 / 0.15 W with the HX wet / Heat-Ex Bottom dry /
+                                            # nose half empty: 1 : 0.53 : 0.2) roughly follow f (1 : 0.77 : 0.22).
+    wall_g_bath_w_k: float = 5.0e-4         # conduction from the dry wall into the liquid at the meniscus (W/K). Small,
+                                            # so the dry share mostly leaves with the exhaust and the wall above a
+                                            # part-full nose runs warm (train: Ann-Plate Top reads ~1020-1035 ohm,
+                                            # tens of K, above a 0-35 % nose in E001)
+    wall_gas_effectiveness: float = 0.05    # share of its heat-taking capacity the gas passing the wall uses: the run
+                                            # valve's vapour (boil + warm to the wall) and, when wet, the exhaust
+                                            # (warm from the bath to the wall). train: F042 (Jun 15 19:00, rv 1 turn,
+                                            # ~50 K, a few slm) left the Cernox flat for 30 min (cooling ~ the 0.2 W
+                                            # load), and E001's 11 h of vapour cooling (rv 0.3-0.85 turns) never
+                                            # filled. F041 (rv 2 turns from 38 K, cooled in ~10 min) wants more; #41.
     wall_lock_lo_k: float = 5.0             # vapour lock of the run path: liquid passes the HX coil below lo, gas
-    wall_lock_hi_k: float = 8.0             # above hi (smoothstep between). lo just above the 4.2 K boiling point of
-                                            # the ~1 atm separator liquid; the 3 K width keeps the handover smooth.
+    wall_lock_hi_k: float = 8.0             # above hi (smoothstep between), only with the column dry (when wet the
+                                            # bath's exhaust keeps the coil cold, spec). lo just above the 4.2 K
+                                            # boiling point of the ~1 atm separator liquid; 3 K wide for smoothness.
 
     # ---------------------------------------------------------------- nose level probe
     probe_bottom_l: float = 0.0             # nose % maps linearly on V_col between these (spec prior 0 and 2.4 L)
@@ -162,10 +168,10 @@ class GreyBoxParams:
             raise ValueError("q0, q0 + q1 and du must be >= 0, and the sub-step must divide 60 s")
         if self.probe_top_l <= self.probe_bottom_l:
             raise ValueError("probe_top_l must be above probe_bottom_l")
-        if min(self.wall_k3_j_k4, self.wall_k1_j_k2, self.wall_h_w_k, self.wall_leak_w) < 0 \
+        if min(self.wall_k3_j_k4, self.wall_k1_j_k2, self.wall_h_w_k, self.wall_g_bath_w_k) < 0 \
                 or self.wall_k3_j_k4 + self.wall_k1_j_k2 <= 0 or not 0.0 <= self.wall_gas_effectiveness <= 1.0 \
                 or self.wall_lock_hi_k <= self.wall_lock_lo_k:
-            raise ValueError("wall: k3, k1, h, leak >= 0 with k3 + k1 > 0, gas effectiveness in [0, 1], lock lo < hi")
+            raise ValueError("wall: k3, k1, h, g >= 0 with k3 + k1 > 0, gas effectiveness in [0, 1], lock lo < hi")
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "outputs" / "greybox" / "params.json"

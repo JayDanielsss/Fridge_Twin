@@ -76,33 +76,45 @@ def boil_energy_j_kg(t_wall: float, t_liq: float) -> float:
     return helium.latent(t_liq) * 1000.0 + CP_GAS_J_KG_K * max(t_wall - t_liq, 0.0)
 
 
-def exchange(t_wall: float, t_liq: float, q_in_w: float, liquid_kg: float, dt: float,
-             p: GreyBoxParams) -> tuple[float, float]:
-    """Advance the wall by `dt` against liquid at `t_liq`; returns (new T_wall, liquid boiled in kg).
-
-    Heat balance `H(T') = H(T) + dt (q_in - h_wall (T' - T_liq))`, implicit in T' (the wall's heat capacity is tiny
-    when cold, so explicit steps would ring). The boiling is capped by the liquid present (`liquid_kg`): if the
-    implicit step would boil more, the wall gives up only what that liquid can take. No exchange when the wall is not
-    warmer than the liquid, or there is no liquid."""
-    h0 = enthalpy_j(t_wall, p)
-    if liquid_kg <= 0.0 or t_wall <= t_liq or p.wall_h_w_k <= 0.0:
-        return max(temperature_k(h0 + dt * q_in_w, p), 1.0), 0.0
-    rhs = h0 + dt * (q_in_w + p.wall_h_w_k * t_liq)
-    c_dt = dt * p.wall_h_w_k
-    t = max(t_wall, t_liq)
-    for _ in range(30):                                   # Newton on a convex, increasing function: converges
-        g = enthalpy_j(t, p) + c_dt * t - rhs
-        t_new = t - g / (heat_capacity_j_k(t, p) + c_dt)
+def _implicit(h0: float, rhs_q: float, links: tuple, dt: float, p: GreyBoxParams, t0: float) -> float:
+    """Solve H(T') = h0 + dt (rhs_q - sum g (T' - t_ref)) for T' (Newton on a convex, increasing function)."""
+    g_sum = sum(g for g, _ in links)
+    rhs = h0 + dt * (rhs_q + sum(g * t for g, t in links))
+    if g_sum <= 0.0:
+        return temperature_k(rhs, p)
+    c_dt, t = dt * g_sum, max(t0, 1e-3)
+    for _ in range(40):
+        t_new = t - (enthalpy_j(t, p) + c_dt * t - rhs) / (heat_capacity_j_k(t, p) + c_dt)
         if abs(t_new - t) < 1e-9 * max(t, 1.0):
-            t = t_new
-            break
-        t = t_new
+            return t_new
+        t = max(t_new, 1e-3)
+    return t
+
+
+def exchange(t_wall: float, t_liq: float, q_in_w: float, liquid_kg: float, dt: float, p: GreyBoxParams,
+             g_w_k: float = 0.0, t_ref: float = 0.0) -> tuple[float, float, float]:
+    """Advance the wall by `dt`; returns (new T_wall, liquid boiled in kg, heat out through `g_w_k` in W).
+
+    Heat balance `H(T') = H(T) + dt (q_in - h_wall (T' - T_liq) - g (T' - T_ref))`, implicit in T' (the wall's heat
+    capacity is tiny when cold, so explicit steps would ring). `h_wall` acts on the liquid arriving on the wall
+    (`liquid_kg` in the step), only while the wall is warmer than it; `g` is a plain conductance (to the bath, or the
+    exhaust gas leaving it). The boiling is capped by the liquid present: if the step would boil more, the wall gives
+    up only what that liquid can take."""
+    h0 = enthalpy_j(t_wall, p)
     e = boil_energy_j_kg(t_wall, t_liq)
-    boiled = p.wall_h_w_k * max(t - t_liq, 0.0) * dt / e
-    if boiled > liquid_kg:                               # not enough liquid: the wall gives only what it can take
-        boiled = liquid_kg
-        t = temperature_k(h0 + dt * q_in_w - boiled * e, p)
-    return max(t, 1.0), boiled
+    links = ((g_w_k, t_ref),) if g_w_k > 0.0 else ()
+    boil = liquid_kg > 0.0 and t_wall > t_liq and p.wall_h_w_k > 0.0
+    if boil:
+        t = _implicit(h0, q_in_w, links + ((p.wall_h_w_k, t_liq),), dt, p, max(t_wall, t_liq))
+        boiled = p.wall_h_w_k * max(t - t_liq, 0.0) * dt / e
+        if boiled > liquid_kg:                           # not enough liquid: the wall gives only what it can take
+            boiled = liquid_kg
+            t = _implicit(h0, q_in_w - boiled * e / dt, links, dt, p, t_wall)
+    else:
+        boiled = 0.0
+        t = _implicit(h0, q_in_w, links, dt, p, t_wall)
+    t = max(t, 1.0)
+    return t, boiled, g_w_k * (t - t_ref)
 
 
 # ------------------------------------------------------------------ vapour lock (run path through the HX coil)

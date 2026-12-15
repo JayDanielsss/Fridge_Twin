@@ -37,10 +37,12 @@ def test_wall_enthalpy_inverts():
 
 
 def test_exchange_cools_the_wall_toward_the_liquid_and_never_boils_more_than_there_is():
-    t, boiled = wall.exchange(50.0, 2.5, 0.0, 1.0, 5.0, P)
+    t, boiled, _ = wall.exchange(50.0, 2.5, 0.0, 1.0, 5.0, P)
     assert 2.5 <= t < 50.0 and boiled > 0.0
-    t, boiled = wall.exchange(50.0, 2.5, 0.0, 1e-4, 5.0, P)
+    t, boiled, _ = wall.exchange(50.0, 2.5, 0.0, 1e-4, 5.0, P)
     assert boiled == pytest.approx(1e-4) and t > 40.0            # 0.1 g barely dents a 50 K wall
+    t, _, q = wall.exchange(10.0, 2.5, 0.0, 0.0, 5.0, P, g_w_k=0.01, t_ref=1.5)
+    assert 1.5 < t < 10.0 and q > 0.0                            # a conductance to the bath cools it too
     assert wall.exchange(2.0, 2.5, 0.0, 1.0, 5.0, P)[1] == 0.0   # a wall colder than the liquid boils nothing
 
 
