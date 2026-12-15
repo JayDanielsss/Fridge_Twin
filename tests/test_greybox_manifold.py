@@ -6,7 +6,7 @@ import math
 import numpy as np
 import pytest
 
-from fridge_twin.env import OBS_CHANNELS, FillEnv
+from fridge_twin.env import OBS_CHANNELS, FillEnv, StepInput
 from fridge_twin.greybox import manifold
 from fridge_twin.greybox.backend import PLACEHOLDER_CHANNELS, REPLAYED_CHANNELS, GreyBoxBackend
 from fridge_twin.greybox.params import GreyBoxParams
@@ -127,6 +127,77 @@ def test_manifold_rises_with_the_replayed_magnet_side_flow():
             env.step(act())
         out[name] = env.obs["obs__return_manifold_psi"]
     assert out["busy"] > out["calm"] + 0.1
+
+
+# --------------------------------------------------------------------------- magnet-side flow above full scale
+
+
+def magnet_fill_frame(n=40, psi=1.5, fridge_slm=20.0):
+    """A magnet fill: the bypass meter pinned from minute 5 on, the recorded manifold held at `psi` there."""
+    f = frame(n=n)
+    f["obs__main_return_slm"] = fridge_slm
+    f["obs__magret_bypass_return_slm"] = 5.0
+    f["obs__return_manifold_psi"] = 0.05
+    f.loc[f.index[5:], "obs__magret_bypass_return_slm"] = manifold.BYPASS_FULL_SCALE_SLM
+    f.loc[f.index[5:], "obs__return_manifold_psi"] = psi
+    return f
+
+
+def test_magnet_side_flow_is_estimated_only_where_the_meter_is_pinned():
+    f = magnet_fill_frame()
+    q = manifold.magnet_side_flow_slm(f, P)
+    assert np.isnan(q[:5]).all()
+    assert (q[5:] >= manifold.BYPASS_FULL_SCALE_SLM).all()
+    assert manifold.magnet_side_flow_slm(frame(n=10), P).shape == (10,)          # no pin: all NaN
+    assert np.isnan(manifold.magnet_side_flow_slm(frame(n=10), P)).all()
+
+
+def test_estimate_closes_the_manifold_balance_on_the_recording():
+    """Held at 1.5 psi with 20 slm metered: the estimate is what the recovery line passes at 1.5 psi, minus 20."""
+    q = manifold.magnet_side_flow_slm(magnet_fill_frame(psi=1.5), P)
+    assert q[20] == pytest.approx(manifold.outflow_slm(1.5 - P.manifold_offset_psi, P) - 20.0, rel=1e-9)
+    assert manifold.magnet_side_flow_slm(magnet_fill_frame(psi=2.4), P)[20] > q[20]      # higher pressure, more flow
+
+
+def test_estimate_never_falls_below_the_full_scale():
+    """The meter says at least 443.74 slm: a low recorded manifold does not pull the estimate under it."""
+    q = manifold.magnet_side_flow_slm(magnet_fill_frame(psi=0.0), P)
+    assert q[20] == pytest.approx(manifold.BYPASS_FULL_SCALE_SLM)
+
+
+def test_replaying_a_magnet_fill_tracks_the_recorded_manifold_and_keeps_the_pinned_reading():
+    f = magnet_fill_frame(psi=2.0)
+    f["obs__separator_return_slm"] = 0.0
+    ep = episode(f)
+    b = GreyBoxBackend()
+    b.reset(ep)
+    pinned_q = manifold.BYPASS_FULL_SCALE_SLM
+    for step in range(1, 30):
+        out = b.step(StepInput(step=step, valves_end={"rv": 0.0, "bv": 0.0, "gvb": 0.0},
+                               valves_mean={"rv": 0.0, "bv": 0.0, "gvb": 0.0}, separator_slm=0.0, gv_mode="manual",
+                               gv_setpoint_torr=None, context=ep.context_at(step)))
+    assert out.obs["obs__magret_bypass_return_slm"] == pinned_q                      # the channel stays recorded
+    assert out.extras["magret_bypass_in_slm"] > pinned_q                              # the inflow uses the estimate
+    # the twin's own Main Return replaces the recording's 20 slm: the twin sits off 2.0 psi by that difference only
+    q = manifold.outflow_slm(2.0 - P.manifold_offset_psi, P) - 20.0 + out.obs["obs__main_return_slm"]
+    assert out.obs["obs__return_manifold_psi"] == pytest.approx(manifold.steady_psi(q, P) + P.manifold_offset_psi,
+                                                               abs=0.02)
+
+
+def test_agent_fill_gas_still_raises_the_manifold_during_a_magnet_fill():
+    """The estimate reads only the recording: gas the twin adds on top of the operator's raises the manifold."""
+    f = magnet_fill_frame(psi=1.5)
+    side = manifold.ReturnSide(P)
+    est = manifold.magnet_side_flow_slm(f, P)
+    rec = {c: float(f[c].iat[10]) for c in ("obs__magnet_return_slm", "obs__magret_bypass_return_slm")}
+    out = {}
+    for extra in (0.0, 150.0):
+        side.reset({"obs__return_manifold_psi": 1.5}, est)
+        for step in range(5, 25):
+            o = side.step(20.0 + extra, 0.0, rec, 780.0, step)
+        out[extra] = o["obs__return_manifold_psi"]
+    assert out[0.0] == pytest.approx(1.5, abs=0.02)
+    assert out[150.0] > out[0.0] + 0.1
 
 
 def test_manifold_resets_from_the_first_recorded_minute():

@@ -126,16 +126,36 @@ class GreyBoxParams:
 
     # ---------------------------------------------------------------- return manifold and return gauges (#40)
     # train (L06 + L07, non-excluded minutes): Return Manifold psi against the total inflow Q = Main + Separator +
-    # Magnet + MagRet-bypass return slm (negative readings as 0), medians per inflow bin: ~0.02 psi at 15-40 slm,
-    # ~0.07 at 110, ~0.13 at 150-350, 0.25 at 425, then 0.35 / 0.39 / 1.16 psi at 456 / 473 / 483 slm (the MagRet
-    # bypass meter pinned at 443.74 slm). Flat, then a knee near 480 slm: the recovery compressor has a throughput.
-    manifold_volume_l: float = 100.0        # V_man, gas volume at room temperature. Prior: the recording moves within
-                                            # a minute (F042: 0.14 -> 1.52 psi in 2 min at the magnet-fill start;
-                                            # 0.60 -> 0.16 psi in 3 min at its end), so the lag is short; fitted in #41
-    recovery_cap_slm: float = 495.0         # Q_out = q_cap (1 - exp(-P / p_c)): a conductance q_cap / p_c (~2500 slm
-    recovery_p_c_psi: float = 0.20          # per psi) at low pressure that saturates at the compressor throughput.
-                                            # Least squares on the bin medians above with q_cap fixed at 490-510 gives
-                                            # p_c 0.19-0.24 psi; 495 / 0.20 puts 473 slm at 0.6 psi and 485 at 0.8 psi
+    # Magnet + MagRet-bypass return slm (negative readings as 0). Minutes with the MagRet-bypass meter below its full
+    # scale (443.74 slm): ~0.02 psi at 15-40 slm, ~0.06 at 100, ~0.13-0.19 at 120-250, and 0.12-0.30 psi at 460-507
+    # slm (the minutes just after a magnet fill, as the meter comes off its pin; e.g. Jun 11 11:59, 507 slm, 0.25 psi).
+    # The #40 prior (q_cap 495 slm, p_c 0.2 psi) read a knee near 480 slm from minutes where the meter was pinned, so
+    # their true flow was unknown; it passes only ~385 slm at 0.3 psi, below what those unpinned minutes show.
+    manifold_volume_l: float = 100.0        # V_man, gas volume at room temperature. The recording moves within a minute
+                                            # (F042: 0.14 -> 1.52 psi in 2 min at the magnet-fill start; 0.71 -> 0.16
+                                            # psi in 2 min at its end). Refit with the estimated magnet-side flow
+                                            # (below): any V up to ~100 L fits the same (pinned rms 0.021-0.024 psi for
+                                            # 5-100 L, 0.034 at 300 L), so the prior stays; #41 refits it
+    recovery_cap_slm: float = 1500.0        # Q_out = q_cap (1 - exp(-P / p_c)): a conductance q_cap / p_c (2500 slm per
+    recovery_p_c_psi: float = 0.60          # psi) at low pressure that saturates at the compressor throughput q_cap.
+                                            # Refit (2026-12-14) by forward simulation over train minutes within 2 h
+                                            # of a pinned meter, with the estimated magnet-side flow in the inflow
+                                            # (manifold.magnet_side_flow_slm), q_cap free: 1479 slm, p_c 0.62 psi
+                                            # (rounded here: 425 slm at 0.2 psi, 1220 at 1 psi, 1470 at 2.4 psi).
+                                            # q_cap fixed at 495 / 600 / 800 / 1200 slm: rms over pinned minutes 0.51 /
+                                            # 0.076 / 0.036 / 0.025 psi (unpinned minutes 0.17-0.18 psi in all: the
+                                            # unexplained manifold rises with little metered flow). At 495 the curve
+                                            # passes less than 443.74 slm plus the metered flows at the recorded
+                                            # pressure in 177 of the 494 pinned minutes (so the twin overshoots);
+                                            # lower caps also contradict the unpinned 460-507 slm minutes. ELOG
+                                            # (Q28): no stated capacity for the recovery compressor (HR3, Kaeser);
+                                            # HR3's inlet pressure depends more on its outlet (buffer tank) pressure
+                                            # than on its inflow (ELOG #1279). Mass balance (Q29: ~40-60 % of the
+                                            # dewar draw boils off in a magnet fill, e.g. Jun 15: ~202 L drawn, ~80 L
+                                            # gained) bounds the magnet-side gas from above at ~700-1400 slm over a
+                                            # fill (not all of it need pass the bypass): over the Jun 12 / 15 / 20
+                                            # fills the estimate carries 35 / 105 / 72 L of LHe as gas of the ~84 /
+                                            # 122 / 105 L boiled with q_cap 1500, 27 / 43 / 36 L with 495.
     relief_psi: float = 3.0                 # PSV400HE, the manifold's relief (P&ID F10123326)
     relief_slm_per_psi: float = 5000.0      # second conductance past the relief: steep, so 500 slm beyond the
                                             # compressor lifts the manifold only ~0.1 psi above 3 psi (never reached
