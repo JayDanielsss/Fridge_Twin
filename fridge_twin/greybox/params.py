@@ -1,0 +1,140 @@
+"""Grey-box twin parameters: hand-set priors now (#37), fitted values later (#41 writes outputs/greybox/params.json).
+
+Every field says where its prior comes from. "train" means L06 + L07 minutes of `outputs/dataset/train.parquet`
+(medians or pooled ratios, read by hand on 2026-12-14; nothing from L08). Later sub-issues add fields here (resistor
+curves #38, wall node #39, manifold #40, residuals #42); a params file that lacks a field keeps its prior, so older
+files still load.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+# Knots (turns) of the run / bypass valve flow curves C_v(theta) (spec: fixed knots on 0-3 turns).
+VALVE_KNOTS_TURNS = (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0)
+
+
+def _linear_cv(per_turn_m2: float, crack_turns: float) -> tuple[float, ...]:
+    return tuple(per_turn_m2 * max(k - crack_turns, 0.0) for k in VALVE_KNOTS_TURNS)
+
+
+@dataclass(frozen=True)
+class GreyBoxParams:
+    # ---------------------------------------------------------------- time stepping
+    substep_s: float = 5.0                  # spec: 12 explicit 5 s sub-steps per 1-min environment step
+
+    # ---------------------------------------------------------------- separator (regulated supply)
+    sep_max_kg: float = 0.096               # ASME paper: max separator inventory 0.096 kg (~0.77 L LHe)
+    sep_temp_k: float = 2.5                 # ASME paper: separator liquid ~2.5 K, held by its pump (not a state)
+    vapour_fraction: float = 0.16           # x: vapour fraction of the transfer. train fill rates: F048 (30 slm,
+                                            # ~28 g/min reaching the nose: 2 L in 25 min plus ~90 slm boil-off) and
+                                            # F002 (~26 g/min beyond the separator's own 96 g) give x ~0.16-0.17.
+                                            # Separator gas over lbl__fill_lhe_drawn_l gives 0.08, but the drawn
+                                            # estimate also counts magnet LHe that never reaches the separator.
+                                            # x = 0.16 refills the separator in ~10 min at 10 slm (design note:
+                                            # ~20-25 min). Fitted in #41.
+    sep_lag_s: float = 10.0                 # pump flow F_sep follows the set point within the minute (train: the
+                                            # reading settles in the first minute after a set-point change)
+    sep_flow_offset_slm: float = 0.64       # train: the Separator Return flowmeter reads set point + 0.64 slm
+                                            # (10 -> 10.64, 20 -> 20.64, 40 -> 40.645)
+
+    # ---------------------------------------------------------------- valves (separator -> nose)
+    du_torr: float = 100.0                  # delta_U: magnet-return pressure minus separator liquid-side pressure.
+                                            # Prior chosen so F040 (a slow fill against a 584 Torr fridge) is slow;
+                                            # fitted in #41.
+    rv_cv_m2: tuple[float, ...] = _linear_cv(8.6e-8, 0.1)   # C_v at VALVE_KNOTS_TURNS (m2, m = C_v sqrt(rho dP)):
+                                            # ~57 g/min at 3 turns and 1 atm drop, enough for the fastest train top-up
+                                            # (F002: 2.83 turns, nose 55 -> 100 % in 5 min plus ~80 slm boil-off);
+                                            # crack at 0.1 turns (slow fills at 0.35-0.54 turns still filled: F027,
+                                            # F036)
+    bv_cv_m2: tuple[float, ...] = _linear_cv(1.0e-7, 0.1)   # bypass line is wider (0.125 in) than the HX tubing
+                                            # (0.10 in) (ASME paper): a slightly larger prior
+    hx_effectiveness: float = 0.5           # epsilon: run-path liquid pre-cooled toward the bath by the lower HX.
+                                            # Prior: halfway; fill boil-off in train (~90 slm at 3 turns) suggests
+                                            # the arriving liquid is not much colder than the separator
+    sep_liquid_height_in: float = 34.4      # liquid head source: the separator bottom mark (column.MARKS)
+
+    # ---------------------------------------------------------------- bath energy
+    q0_w: float = 0.6                       # Q_leak = Q0 + Q1 (1 - V/V_full): Q0 is the leak into a column at or
+                                            # above V_full. train hold minutes (valves shut): with the nose at 100 %
+                                            # Main Return is ~10 slm at 2.6 Torr (~0.55 W) and ~8 slm at 4.0 K
+                                            # (~0.5 W); with the nose at 10-90 % it is 3.6 slm at 1.33 K and 2.8 slm
+                                            # at 4.0 K (~0.2 W, the ASME paper's baseline). So the leak into the
+                                            # liquid grows with the wetted height (heat entering through wetted wall).
+    q1_w: float = -0.4                      # hence Q1 < 0: Q = 0.2 W for a near-empty nose, 0.6 W from Heat-Ex Bottom
+                                            # up. The design assumed Q1 >= 0; the data say the opposite sign, so the
+                                            # constraint is Q0 >= 0 and Q0 + Q1 >= 0 (Q never negative). Fitted in #41.
+    v_full_l: float = 4.4                   # V_full in Q1 (1 - V/V_full): the Heat-Ex Bottom volume (spec)
+    bath_c_min_j_per_k: float = 0.5         # floor on the bath heat capacity when nearly dry (keeps the implicit
+                                            # temperature update well posed); placeholder until the wall node (#39)
+    wet_threshold_kg: float = 1.0e-5        # column wet above this liquid mass (~0.07 cm3)
+
+    # ---------------------------------------------------------------- pumping (GV bypass -> Roots stack, boosters off)
+    s_backing_m3h: float = 756.0            # ASME paper: SV630 backing pump, 756 m3/h
+    pump_gas_temp_k: float = 293.15         # the pumped gas is at room temperature at the pump
+    gvb_knots_turns: tuple[float, ...] = (0.0, 0.010, 0.013, 0.015, 0.017, 0.019, 0.021, 0.023, 0.025, 0.027,
+                                          0.035, 0.058, 0.080, 0.125, 0.175, 0.238, 0.280)
+    gvb_cond_lmin: tuple[float, ...] = (0.001, 0.003, 0.006, 0.0136, 0.0172, 0.027, 0.034, 0.045, 0.57, 0.89,
+                                        27.0, 565.0, 737.0, 1000.0, 1010.0, 1017.0, 1020.0)
+                                            # GV-bypass conductance C_gvb at the knots, L/min at pump temperature, at
+                                            # zero pressure. train hold minutes (valves shut, nose > 1 %): per bin of
+                                            # GV position, Main Return slm and fridge pressure give S_eff; C from
+                                            # 1/S_eff = 1/C + 1/S_backing, divided by (1 + P/gvb_p_visc_torr).
+                                            # Log-interpolated between knots.
+    gvb_p_visc_torr: float = 0.85           # viscous flow: C grows as (1 + P/p_visc). Needed because the open GV
+                                            # bypass pumps ~3.6 slm at 1.33 Torr, ~10 slm at 2.6 Torr and ~90 slm
+                                            # at ~10 Torr in fills (train); a constant C cannot do all three.
+                                            # Infinity recovers the spec's pressure-independent C_gvb(theta).
+    fridge_gas_volume_l: float = 22.4       # ASME paper: shell + nose 0.79 ft3 (the dry-column gas volume)
+
+    # ---------------------------------------------------------------- nose level probe
+    probe_bottom_l: float = 0.0             # nose % maps linearly on V_col between these (spec prior 0 and 2.4 L)
+    probe_top_l: float = 2.4
+
+    def __post_init__(self):
+        for name in ("rv_cv_m2", "bv_cv_m2"):
+            v = tuple(float(x) for x in getattr(self, name))
+            object.__setattr__(self, name, v)
+            if len(v) != len(VALVE_KNOTS_TURNS) or any(x < 0 for x in v) or any(b < a for a, b in zip(v, v[1:])):
+                raise ValueError(f"{name}: {len(VALVE_KNOTS_TURNS)} non-negative, non-decreasing values")
+        for name in ("gvb_knots_turns", "gvb_cond_lmin"):
+            object.__setattr__(self, name, tuple(float(x) for x in getattr(self, name)))
+        k, c = self.gvb_knots_turns, self.gvb_cond_lmin
+        if len(k) != len(c) or any(b <= a for a, b in zip(k, k[1:])) or any(x <= 0 for x in c) \
+                or any(b < a for a, b in zip(c, c[1:])):
+            raise ValueError("gvb: increasing knots and positive, non-decreasing conductances of the same length")
+        if not 0.0 < self.vapour_fraction < 1.0:
+            raise ValueError("vapour_fraction must be in (0, 1)")
+        if not 0.0 <= self.hx_effectiveness <= 1.0:
+            raise ValueError("hx_effectiveness must be in [0, 1]")
+        if min(self.q0_w, self.q0_w + self.q1_w, self.du_torr) < 0 or self.substep_s <= 0 or 60.0 % self.substep_s:
+            raise ValueError("q0, q0 + q1 and du must be >= 0, and the sub-step must divide 60 s")
+        if self.probe_top_l <= self.probe_bottom_l:
+            raise ValueError("probe_top_l must be above probe_bottom_l")
+
+
+DEFAULT_PATH = Path(__file__).resolve().parents[2] / "outputs" / "greybox" / "params.json"
+
+
+def save_params(p: GreyBoxParams, path: Path, meta: dict | None = None) -> None:
+    """Write `{"params": ..., "meta": ...}` (meta: the fit's data hash, date, ... in #41)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    d = {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(p).items()}
+    path.write_text(json.dumps({"params": d, "meta": meta or {}}, indent=2) + "\n")
+
+
+def load_params(path: Path | None = None) -> GreyBoxParams:
+    """The parameters in `path` (default outputs/greybox/params.json) if it exists, else the priors. Fields the
+    file lacks keep their priors; unknown fields are an error."""
+    path = Path(path) if path is not None else DEFAULT_PATH
+    if not path.exists():
+        return GreyBoxParams()
+    d = json.loads(path.read_text()).get("params", {})
+    known = {f.name for f in fields(GreyBoxParams)}
+    unknown = sorted(set(d) - known)
+    if unknown:
+        raise ValueError(f"{path}: unknown parameters {unknown}")
+    return GreyBoxParams(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in d.items()})

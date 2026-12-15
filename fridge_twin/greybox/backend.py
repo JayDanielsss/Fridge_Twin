@@ -1,0 +1,153 @@
+"""`GreyBoxBackend`: the grey-box twin behind the environment's `TwinBackend` interface (#37 tracer).
+
+`reset(episode)` sets the physics state from the first recorded minute (Reset rules of the #6 design) and returns
+that minute's observations; `step` advances the physics one minute and returns 1-min means. Channels the physics
+does not model yet return the recorded minute (`PLACEHOLDER_CHANNELS`, emptied by #38-#40); `REPLAYED_CHANNELS`
+are context nothing in the fridge changes in phase 1 and stay recorded.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+from ..dataset.vapour import T_MAX, T_MIN, its90_t
+from ..env.backend import StepInput, StepOutput
+from ..env.core import fridge_pressure_torr as recorded_fridge_pressure
+from ..env.episodes import OBS_CHANNELS, Episode
+from ..labels.wet import HX_BOT_THRESHOLD
+from . import column, helium
+from .params import GreyBoxParams, load_params
+from .physics import Drive, State, advance_minute, column_volume_l, nose_pct
+
+# What the physics computes now.
+PHYSICS_CHANNELS = (
+    "act__rv_pos_turns", "act__bv_pos_turns", "act__gvb_pos_turns",       # minute means of the commanded motion
+    "obs__nose_lhe_pct", "obs__fridge_1000_torr", "obs__fridge_100_torr",
+    "obs__separator_return_slm", "obs__main_return_slm",
+)
+# Recorded value of the minute until a later sub-issue models them. Remove entries as they are built.
+PLACEHOLDER_CHANNELS = (
+    "obs__ann_plate_top_ohm", "obs__heat_ex_bottom_ohm", "obs__heat_ex_top_ohm",   # #38 resistors + #39 wall node
+    "obs__separator_bottom_ohm", "obs__separator_top_ohm", "obs__baffle_top_ohm",  # #38 resistors + baffle node
+    "obs__separator_return_torr",                                                   # #40 return gauges
+    "obs__return_manifold_psi", "obs__main_return_1_psi",                          # #40 return manifold
+)
+# Replayed context: nothing the fridge does changes them in phase 1 (design: *Replayed context channels*).
+REPLAYED_CHANNELS = ("obs__magnet_return_slm", "obs__magret_bypass_return_slm", "obs__ivc_torr")
+
+FRIDGE_100_PIN_TORR = 125.234      # the value Fridge/100 pins at in L06-L08 (dataset.adapter marks >= 125 saturated)
+HEATEX_TOP_WET_OHM = 1400.0        # labels Params.wet_ohm (Heat-Ex Top has no temperature table, ADR-0006)
+MAGNET_RETURN_FALLBACK_TORR = 781.6  # train median of ctx__magnet_return_torr, for gaps before any reading
+DEFAULT_T_BATH_K = 1.6             # when the first minute's fridge pressure is missing
+
+
+def wet_threshold_ohm(t_bath: float) -> float:
+    """ADR-0006 wet threshold (Heat-Ex Bottom table, linear in T, flat beyond), used for Ann-Plate Top too."""
+    ts, rs = HX_BOT_THRESHOLD.index.to_numpy(float), HX_BOT_THRESHOLD.to_numpy(float)
+    if t_bath <= ts[0]:
+        return float(rs[0])
+    if t_bath >= ts[-1]:
+        return float(rs[-1])
+    for i in range(len(ts) - 1):
+        if t_bath <= ts[i + 1]:
+            return float(rs[i] + (t_bath - ts[i]) / (ts[i + 1] - ts[i]) * (rs[i + 1] - rs[i]))
+    return float(rs[-1])
+
+
+def reset_column_l(obs: dict[str, float], t_bath: float, p: GreyBoxParams) -> float:
+    """Column volume from the first minute: from the nose % below 100 %; at 100 % the Confluence volume of the
+    highest wet resistor (Ann-Plate Top, Heat-Ex Bottom, Heat-Ex Top), at least the probe top. Separator and Baffle
+    sensors are not used: they cool on every cold fill without liquid (#5)."""
+    nose = obs.get("obs__nose_lhe_pct", math.nan)
+    if not math.isnan(nose) and nose < 100.0:
+        return p.probe_bottom_l + max(nose, 0.0) / 100.0 * (p.probe_top_l - p.probe_bottom_l)
+    v = p.probe_top_l
+    thr = wet_threshold_ohm(t_bath)
+    for name, ch, limit in (("ann_plate_top", "obs__ann_plate_top_ohm", thr),
+                            ("heat_ex_bottom", "obs__heat_ex_bottom_ohm", thr),
+                            ("heat_ex_top", "obs__heat_ex_top_ohm", HEATEX_TOP_WET_OHM)):
+        r = obs.get(ch, math.nan)
+        if not math.isnan(r) and r >= limit:
+            v = max(v, column.MARK_VOLUME_L[name])
+    return v
+
+
+def _nan0(v) -> float:
+    return 0.0 if v is None or math.isnan(v) else float(v)
+
+
+class GreyBoxBackend:
+    name = "greybox"
+
+    def __init__(self, params: GreyBoxParams | None = None, params_path: Path | None = None):
+        """`params` wins; else `params_path` (default outputs/greybox/params.json) if it exists; else the priors."""
+        self.params = params if params is not None else load_params(params_path)
+        self.episode: Episode | None = None
+        self.state: State | None = None
+        self.valves: dict[str, float] = {}
+        self.last_magnet_torr = MAGNET_RETURN_FALLBACK_TORR
+
+    @property
+    def v_col_l(self) -> float:
+        return column_volume_l(self.state)
+
+    def reset(self, episode: Episode) -> dict[str, float]:
+        p = self.params
+        self.episode = episode
+        obs = episode.obs_at(0)
+        t = float(its90_t(recorded_fridge_pressure(obs)))
+        if math.isnan(t):
+            pf = recorded_fridge_pressure(obs)
+            t = DEFAULT_T_BATH_K if math.isnan(pf) else (T_MAX if pf > 100.0 else T_MIN)
+        v = reset_column_l(obs, t, p)
+        m_col = v * 1e-3 * helium.rho_l(t)
+        m_gas = 0.0
+        if m_col <= p.wet_threshold_kg:                   # dry nose: the fridge gas at the recorded pressure
+            m_col = 0.0
+            pf = _nan0(recorded_fridge_pressure(obs))
+            m_gas = pf * helium.PA_PER_TORR * p.fridge_gas_volume_l * 1e-3 * helium.M_HE / (helium.R_GAS * t)
+        self.state = State(m_sep=p.sep_max_kg, m_col=m_col, t_bath=t, m_gas=m_gas,
+                           f_sep=_nan0(obs.get("obs__separator_return_slm")))
+        self.valves = {"rv": _nan0(obs.get("act__rv_pos_turns")), "bv": _nan0(obs.get("act__bv_pos_turns")),
+                       "gvb": _nan0(obs.get("act__gvb_pos_turns"))}
+        mag = episode.context_at(0)["magnet_return_torr"]
+        self.last_magnet_torr = MAGNET_RETURN_FALLBACK_TORR if math.isnan(mag) else mag
+        return obs
+
+    def step(self, inp: StepInput) -> StepOutput:
+        if self.episode is None:
+            raise RuntimeError("reset() first")
+        p, ctx, v0, v1 = self.params, inp.context, self.valves, inp.valves_end
+        mag = ctx.get("magnet_return_torr", math.nan)
+        if math.isnan(mag):                               # gap: hold the last known magnet pressure
+            mag = self.last_magnet_torr
+        self.last_magnet_torr = mag
+        pump_off = ctx.get("pump_off", 0.0)
+        d = Drive(rv0=v0["rv"], rv1=v1["rv"], bv0=v0["bv"], bv1=v1["bv"], gvb0=v0["gvb"], gvb1=v1["gvb"],
+                  separator_slm=float(inp.separator_slm), magnet_return_torr=mag,
+                  pump_on=not (pump_off == 1.0))
+        r = advance_minute(self.state, d, p)
+        self.state, self.valves = r.state, dict(v1)
+
+        recorded = self.episode.obs_at(inp.step)
+        obs = {c: recorded[c] for c in PLACEHOLDER_CHANNELS + REPLAYED_CHANNELS}
+        n = len(r.p_sub_torr)
+        obs.update({
+            "act__rv_pos_turns": inp.valves_mean["rv"], "act__bv_pos_turns": inp.valves_mean["bv"],
+            "act__gvb_pos_turns": inp.valves_mean["gvb"],
+            "obs__nose_lhe_pct": sum(nose_pct(v, p) for v in r.v_sub_l) / n,
+            "obs__fridge_1000_torr": r.p_mean_torr,
+            "obs__fridge_100_torr": sum(min(x, FRIDGE_100_PIN_TORR) for x in r.p_sub_torr) / n,
+            "obs__separator_return_slm": r.separator_return_slm,
+            "obs__main_return_slm": r.main_return_slm,
+        })
+        s = r.state
+        extras = {"m_sep_kg": s.m_sep, "m_col_kg": s.m_col, "v_col_l": r.v_col_l, "t_bath_k": s.t_bath,
+                  "m_gas_kg": s.m_gas, "f_sep_slm": s.f_sep, "p_end_torr": r.p_end_torr,
+                  "magnet_out_kg": r.magnet_out_kg, "main_pumped_kg": r.main_pumped_kg,
+                  "separator_gas_kg": r.separator_gas_kg, "run_kg": r.run_kg, "bypass_kg": r.bypass_kg,
+                  "q_leak_w": r.q_leak_w, "s_eff_lmin": r.s_eff_lmin, "valve_dp_torr": r.valve_dp_torr,
+                  "column_height_in": column.height_in(r.v_col_l)}
+        lhe = r.magnet_out_kg / helium.RHO_DRAW_KG_M3 * 1000.0
+        return StepOutput(obs={c: float(obs[c]) for c in OBS_CHANNELS}, lhe_drawn=lhe, extras=extras)
