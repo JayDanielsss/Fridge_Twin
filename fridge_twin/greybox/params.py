@@ -93,6 +93,30 @@ class GreyBoxParams:
     probe_bottom_l: float = 0.0             # nose % maps linearly on V_col between these (spec prior 0 and 2.4 L)
     probe_top_l: float = 2.4
 
+    # ---------------------------------------------------------------- return manifold and return gauges (#40)
+    # train (L06 + L07, non-excluded minutes): Return Manifold psi against the total inflow Q = Main + Separator +
+    # Magnet + MagRet-bypass return slm (negative readings as 0), medians per inflow bin: ~0.02 psi at 15-40 slm,
+    # ~0.07 at 110, ~0.13 at 150-350, 0.25 at 425, then 0.35 / 0.39 / 1.16 psi at 456 / 473 / 483 slm (the MagRet
+    # bypass meter pinned at 443.74 slm). Flat, then a knee near 480 slm: the recovery compressor has a throughput.
+    manifold_volume_l: float = 100.0        # V_man, gas volume at room temperature. Prior: the recording moves within
+                                            # a minute (F042: 0.14 -> 1.52 psi in 2 min at the magnet-fill start;
+                                            # 0.60 -> 0.16 psi in 3 min at its end), so the lag is short; fitted in #41
+    recovery_cap_slm: float = 495.0         # Q_out = q_cap (1 - exp(-P / p_c)): a conductance q_cap / p_c (~2500 slm
+    recovery_p_c_psi: float = 0.20          # per psi) at low pressure that saturates at the compressor throughput.
+                                            # Least squares on the bin medians above with q_cap fixed at 490-510 gives
+                                            # p_c 0.19-0.24 psi; 495 / 0.20 puts 473 slm at 0.6 psi and 485 at 0.8 psi
+    relief_psi: float = 3.0                 # PSV400HE, the manifold's relief (P&ID F10123326)
+    relief_slm_per_psi: float = 5000.0      # second conductance past the relief: steep, so 500 slm beyond the
+                                            # compressor lifts the manifold only ~0.1 psi above 3 psi (never reached
+                                            # in train; a guard for the agent, #36)
+    manifold_offset_psi: float = 0.0        # gauge reading minus model pressure. train least squares: -0.006 psi
+    mr1_offset_psi: float = 0.181           # Main Return #1 psi = a + b * manifold reading + c * Main Return slm:
+    mr1_manifold_gain: float = 0.770        # train least squares over all minutes (rmse 0.06 psi); b < 1 and the
+    mr1_psi_per_slm: float = 0.00144        # offset a are gauge calibration (the two MKS 946 heads disagree)
+    sep_torr_offset: float = 1.68           # Separator Return Torr = magnet return Torr - (d0 + d1 * Separator
+    sep_torr_per_slm: float = 0.393         # Return slm): the flow-controller drop. train least squares on minutes
+                                            # with neither gauge pinned (rmse 1.9 Torr): ~6 Torr at 10 slm, ~9.5 at 20
+
     def __post_init__(self):
         for name in ("rv_cv_m2", "bv_cv_m2"):
             v = tuple(float(x) for x in getattr(self, name))
