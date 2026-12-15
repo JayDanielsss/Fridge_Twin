@@ -17,6 +17,7 @@ from ..env.core import fridge_pressure_torr as recorded_fridge_pressure
 from ..env.episodes import OBS_CHANNELS, Episode
 from ..labels.wet import HX_BOT_THRESHOLD
 from . import column, helium
+from .manifold import ReturnSide
 from .params import GreyBoxParams, load_params
 from .physics import Drive, State, advance_minute, column_volume_l, nose_pct
 
@@ -25,13 +26,12 @@ PHYSICS_CHANNELS = (
     "act__rv_pos_turns", "act__bv_pos_turns", "act__gvb_pos_turns",       # minute means of the commanded motion
     "obs__nose_lhe_pct", "obs__fridge_1000_torr", "obs__fridge_100_torr",
     "obs__separator_return_slm", "obs__main_return_slm",
+    "obs__separator_return_torr", "obs__return_manifold_psi", "obs__main_return_1_psi",   # #40 return side
 )
 # Recorded value of the minute until a later sub-issue models them. Remove entries as they are built.
 PLACEHOLDER_CHANNELS = (
     "obs__ann_plate_top_ohm", "obs__heat_ex_bottom_ohm", "obs__heat_ex_top_ohm",   # #38 resistors + #39 wall node
     "obs__separator_bottom_ohm", "obs__separator_top_ohm", "obs__baffle_top_ohm",  # #38 resistors + baffle node
-    "obs__separator_return_torr",                                                   # #40 return gauges
-    "obs__return_manifold_psi", "obs__main_return_1_psi",                          # #40 return manifold
 )
 # Replayed context: nothing the fridge does changes them in phase 1 (design: *Replayed context channels*).
 REPLAYED_CHANNELS = ("obs__magnet_return_slm", "obs__magret_bypass_return_slm", "obs__ivc_torr")
@@ -87,6 +87,7 @@ class GreyBoxBackend:
         self.state: State | None = None
         self.valves: dict[str, float] = {}
         self.last_magnet_torr = MAGNET_RETURN_FALLBACK_TORR
+        self.returns = ReturnSide(self.params)
 
     @property
     def v_col_l(self) -> float:
@@ -113,6 +114,7 @@ class GreyBoxBackend:
                        "gvb": _nan0(obs.get("act__gvb_pos_turns"))}
         mag = episode.context_at(0)["magnet_return_torr"]
         self.last_magnet_torr = MAGNET_RETURN_FALLBACK_TORR if math.isnan(mag) else mag
+        self.returns.reset(obs)
         return obs
 
     def step(self, inp: StepInput) -> StepOutput:
@@ -142,6 +144,7 @@ class GreyBoxBackend:
             "obs__separator_return_slm": r.separator_return_slm,
             "obs__main_return_slm": r.main_return_slm,
         })
+        obs.update(self.returns.step(r.main_return_slm, r.separator_return_slm, recorded, mag))
         s = r.state
         extras = {"m_sep_kg": s.m_sep, "m_col_kg": s.m_col, "v_col_l": r.v_col_l, "t_bath_k": s.t_bath,
                   "m_gas_kg": s.m_gas, "f_sep_slm": s.f_sep, "p_end_torr": r.p_end_torr,
@@ -149,5 +152,6 @@ class GreyBoxBackend:
                   "separator_gas_kg": r.separator_gas_kg, "run_kg": r.run_kg, "bypass_kg": r.bypass_kg,
                   "q_leak_w": r.q_leak_w, "s_eff_lmin": r.s_eff_lmin, "valve_dp_torr": r.valve_dp_torr,
                   "column_height_in": column.height_in(r.v_col_l)}
+        extras.update(self.returns.extras)
         lhe = r.magnet_out_kg / helium.RHO_DRAW_KG_M3 * 1000.0
         return StepOutput(obs={c: float(obs[c]) for c in OBS_CHANNELS}, lhe_drawn=lhe, extras=extras)
