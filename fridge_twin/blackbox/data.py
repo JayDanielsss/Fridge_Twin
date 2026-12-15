@@ -224,20 +224,31 @@ def fill_exo_nans(exo: np.ndarray, medians: np.ndarray) -> np.ndarray:
 
 
 def assign_folds(episodes: dict[str, EpisodeArrays], k: int) -> dict[str, int]:
-    """Grouped folds by episode, deterministic and greedy: boil-off episodes first (so they land in different
-    folds), then by cold fills and length; each goes to the fold with the fewest cold fills, then boil-off
-    episodes, then minutes (ties to the lowest fold)."""
+    """Grouped folds by episode, deterministic and greedy. Boil-off episodes are placed first, then episodes with
+    cold fills, then the rest, longest first. Each goes to the fold that has the fewest of what it carries: boil-off
+    episodes, then cold fills, then episodes, then minutes (ties to the lowest fold). So the boil-off episodes
+    land in different folds, cold fills spread, and the folds stay even in episodes and minutes."""
     def stats(a: EpisodeArrays):
         return (int((a.minute_type == "boiloff").any()), sum(t == "cold_fill" for t in a.fill_types), len(a))
 
     order = sorted(episodes, key=lambda e: (*(-s for s in stats(episodes[e])), e))
-    load = [[0, 0, 0] for _ in range(k)]   # cold fills, boil-off episodes, minutes
+    load = [{"boil": 0, "cold": 0, "eps": 0, "min": 0} for _ in range(k)]
     out = {}
     for e in order:
         boil, cold, n = stats(episodes[e])
-        j = min(range(k), key=lambda i: (load[i][0], load[i][1], load[i][2], i))
+
+        def key(i):
+            f = load[i]
+            if boil:
+                return (f["boil"], f["cold"], f["eps"], f["min"], i)
+            if cold:
+                return (f["cold"], f["eps"], f["min"], i)
+            return (f["eps"], f["min"], i)
+
+        j = min(range(k), key=key)
         out[e] = j
-        load[j][0] += cold
-        load[j][1] += boil
-        load[j][2] += n
+        load[j]["boil"] += boil
+        load[j]["cold"] += cold
+        load[j]["eps"] += 1
+        load[j]["min"] += n
     return out

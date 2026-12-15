@@ -38,3 +38,12 @@ def test_real_arrays_have_the_minute_types_and_draws(arrays):
     types = np.concatenate([a.minute_type for a in arr.values()])
     assert {"hold", "top_up", "cold_fill", "boiloff"} <= set(types)
     assert sum(len(a.fill_start) for a in arr.values()) == 48
+
+
+def test_real_folds_are_balanced_in_episodes_and_minutes(arrays):
+    _, arr = arrays
+    folds = assign_folds(arr, 5)
+    n = [sum(1 for f in folds.values() if f == k) for k in range(5)]
+    mins = [sum(len(arr[e]) for e, f in folds.items() if f == k) for k in range(5)]
+    assert max(n) <= 5 and min(n) >= 3
+    assert max(mins) <= 2.0 * min(mins)

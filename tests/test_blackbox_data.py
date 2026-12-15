@@ -89,6 +89,8 @@ def test_folds_split_the_two_boiloff_episodes_and_spread_cold_fills():
     for k in range(5):
         assert sum(len(eps[e].fill_start) for e, f in folds.items() if f == k) >= 1
     assert assign_folds(eps, 5) == folds
+    sizes = [sum(1 for f in folds.values() if f == k) for k in range(5)]
+    assert max(sizes) - min(sizes) <= 1
 
 
 def test_valve_track_follows_commands_at_drive_speed():
