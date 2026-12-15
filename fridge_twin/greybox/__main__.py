@@ -4,6 +4,8 @@
     python -m fridge_twin.greybox replay                           # every training episode
     python -m fridge_twin.greybox replay --episodes E002 --plot    # plus <out>/replay/<episode>_resistors.png
     python -m fridge_twin.greybox resistors                        # fit the resistor curves (#38)
+    python -m fridge_twin.greybox fit                              # stage-1 physics fit on L06 + L07 (#41)
+    python -m fridge_twin.greybox fit --max-windows 40 --max-nfev 3 --out /tmp/x    # a quick smoke run
 
 `replay` drives the twin inside `FillEnv` with the operator's recorded actions (`ReplayPolicy`) and writes
 <out>/replay/<episode>.parquet: one row per minute (row 0 = reset) with `rec__<channel>` (recording),
@@ -12,6 +14,9 @@
 (the first minute held). Every recorded minute is replayed, even past a fail state the environment would end on.
 `resistors` fits the level-resistor thermometer curves, their dry nodes and the baffle node (fit_resistors.py) and
 writes <out>/resistor_curves.csv, which the twin loads when present.
+`fit` rolls the twin over 2-hour windows of the training episodes and fits the physics parameters (fit.py): it writes
+<out>/params.json (with the data hash and date, which the backend loads when present), fit_log.csv (per-window loss
+terms before and after), fit_parameters.csv and fit_meta.json.
 Only `train.parquet` is read: the test load (L08) is reserved for #8.
 """
 
@@ -127,6 +132,37 @@ def cmd_resistors(args) -> int:
     return 0
 
 
+def cmd_fit(args) -> int:
+    from . import fit
+    r = fit.run_fit(Path(args.dataset), Path(args.out), Path(args.constants),
+                    Path(args.resistors) if Path(args.resistors).exists() else None, seed=args.seed,
+                    max_windows=args.max_windows, max_nfev=args.max_nfev, workers=args.workers,
+                    n_steps=args.window_steps, stride=args.stride, init=Path(args.init) if args.init else None, verbose=0 if args.quiet else 1)
+    m = r["meta"]
+    print(r["table"].to_string(index=False, float_format=lambda x: f"{x:.4g}"))
+    for k in fit.TERMS:
+        print(f"{k:9s} chi2 prior {m['loss_prior'][k]:12.1f}  fit {m['loss_fit'][k]:12.1f}")
+    print(f"{m['windows']} windows, {m['nfev']} evaluations, {m['wall_time_s']:.0f} s, status {m['status']}: "
+          f"{m['message']}")
+    print(f"at a bound: {m['at_bound'] or 'none'}; wrote {Path(args.out) / 'params.json'}")
+    return 0
+
+
+def cmd_checks(args) -> int:
+    from . import fit_checks as fc
+    params = load_params(Path(args.params))
+    h = fc.hold_check(params)
+    print(f"hold at {h['pressure_torr']:.2f} Torr (GV bypass {h['gvb_turns']:.4f} turns): Main Return {h['main_return_slm']:.2f} slm "
+          f"(paper {h['paper_slm']}), heat carried {h['heat_carried_w']:.3f} W (paper {h['paper_w']}), Q_leak {h['q_leak_w']:.3f} W")
+    d = fc.pump_down_check(params)
+    for k in ("warm_293K", "cold_80K"):
+        print(f"pump-down {k}: " + ", ".join(f"{t:g} Torr in {v:.1f} s (paper {d['paper_s'][t]:.0f} s)" for t, v in d[k].items()))
+    rd = Path(args.out) / "replay"
+    if rd.exists():
+        print(fc.manifold_check(rd).to_string(index=False, float_format=lambda x: f"{x:.2f}"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog="python -m fridge_twin.greybox", description=__doc__,
@@ -143,11 +179,31 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("resistors", help="fit the level-resistor curves on train (L06 + L07)")
     rs.add_argument("--dataset", default=str(REPO / "outputs" / "dataset"))
     rs.add_argument("--out", default=str(REPO / "outputs" / "greybox"))
+    ft = sub.add_parser("fit", help="stage-1 physics fit on L06 + L07 (2-hour rollouts)")
+    ft.add_argument("--dataset", default=str(REPO / "outputs" / "dataset"))
+    ft.add_argument("--constants", default=str(REPO / "outputs" / "actuators" / "constants.csv"))
+    ft.add_argument("--resistors", default=str(RESISTORS_PATH), help="resistor_curves.csv (built-in if missing)")
+    ft.add_argument("--out", default=str(REPO / "outputs" / "greybox"))
+    ft.add_argument("--seed", type=int, default=0, help="seed of the window subset (--max-windows)")
+    ft.add_argument("--max-windows", type=int, default=None, help="fit a seeded random subset of this many windows")
+    ft.add_argument("--max-nfev", type=int, default=30, help="optimiser iterations (function evaluations)")
+    ft.add_argument("--workers", type=int, default=8, help="processes for the rollouts")
+    ft.add_argument("--window-steps", type=int, default=120, help="steps (minutes) per window")
+    ft.add_argument("--stride", type=int, default=60, help="minutes between window starts")
+    ft.add_argument("--init", default=None, help="start from this params.json (default: the priors)")
+    ft.add_argument("--quiet", action="store_true")
+    ck = sub.add_parser("checks", help="hold-time, pump-down and manifold checks of the fitted parameters")
+    ck.add_argument("--params", default=str(DEFAULT_PATH))
+    ck.add_argument("--out", default=str(REPO / "outputs" / "greybox"), help="folder with replay/ (manifold check)")
     args = ap.parse_args(argv)
     if args.cmd == "replay":
         return cmd_replay(args, rp)
     if args.cmd == "resistors":
         return cmd_resistors(args)
+    if args.cmd == "checks":
+        return cmd_checks(args)
+    if args.cmd == "fit":
+        return cmd_fit(args)
     return 2
 
 

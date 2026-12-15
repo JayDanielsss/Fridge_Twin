@@ -28,7 +28,9 @@ class GreyBoxParams:
     # ---------------------------------------------------------------- separator (regulated supply)
     sep_max_kg: float = 0.096               # ASME paper: max separator inventory 0.096 kg (~0.77 L LHe)
     sep_temp_k: float = 2.5                 # ASME paper: separator liquid ~2.5 K, held by its pump (not a state)
-    vapour_fraction: float = 0.16           # x: vapour fraction of the transfer. train fill rates: F048 (30 slm,
+    vapour_fraction: float = 0.05           # x: vapour fraction of the transfer. Jay (2026-12-14): the transfer line is
+                                            # well insulated, so x is small: prior 0.05, #41 bounds it to [0.01, 0.15].
+                                            # (#37's 0.16 came from fill rates: F048 (30 slm,
                                             # ~28 g/min reaching the nose: 2 L in 25 min plus ~90 slm boil-off) and
                                             # F002 (~26 g/min beyond the separator's own 96 g) give x ~0.16-0.17.
                                             # Separator gas over lbl__fill_lhe_drawn_l gives 0.08, but the drawn
@@ -120,6 +122,16 @@ class GreyBoxParams:
                                             # bath's exhaust keeps the coil cold, spec). lo just above the 4.2 K
                                             # boiling point of the ~1 atm separator liquid; 3 K wide for smoothness.
 
+    # ---------------------------------------------------------------- instrument offsets and the dry fridge's gas source (#41)
+    main_return_offset_slm: float = 0.9     # Main Return's flowmeter zero offset (Jay): a dry fridge with no inflow reads
+                                            # ~0.9 slm (train E001 dry hold: 1.04 slm at 0.06 Torr, where the pumps take
+                                            # ~0.07 slm). Added to the observation only; the manifold gets the real flow.
+    fridge_100_offset_torr: float = 0.28    # Fridge/100 reads 0.28 Torr above Fridge/1000 at every pressure up to ~20 Torr
+                                            # (train median of the difference, 0.26-0.31). Added to that observation only.
+    gas_leak_slm: float = 0.0               # a small gas source into the dry fridge (desorption, leaks): a dry nose with no
+                                            # inflow sits at ~0.06 Torr (Fridge/1000) in train instead of pumping to 0.
+                                            # Zero here (it adds helium the magnet never gave); #41 fits it from 0.03.
+
     # ---------------------------------------------------------------- nose level probe
     probe_bottom_l: float = 0.0             # nose % maps linearly on V_col between these (spec prior 0 and 2.4 L)
     probe_top_l: float = 2.4
@@ -186,6 +198,8 @@ class GreyBoxParams:
             raise ValueError("hx_effectiveness must be in [0, 1]")
         if min(self.q0_w, self.q0_w + self.q1_w, self.du_torr) < 0 or self.substep_s <= 0 or 60.0 % self.substep_s:
             raise ValueError("q0, q0 + q1 and du must be >= 0, and the sub-step must divide 60 s")
+        if min(self.main_return_offset_slm, self.fridge_100_offset_torr, self.gas_leak_slm) < 0:
+            raise ValueError("instrument offsets and the gas leak must be >= 0")
         if self.probe_top_l <= self.probe_bottom_l:
             raise ValueError("probe_top_l must be above probe_bottom_l")
         if min(self.wall_k3_j_k4, self.wall_k1_j_k2, self.wall_h_w_k, self.wall_g_bath_w_k) < 0 \
