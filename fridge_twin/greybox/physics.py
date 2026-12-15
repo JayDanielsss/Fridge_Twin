@@ -11,12 +11,16 @@ States (spec *States* 1-4; the baffle and wall nodes come with #38/#39):
   bath warms (He I is ~14 % lighter at 4.2 K than He II); mass is the conserved quantity.
 - `t_bath`: bath temperature (K). Wet: P_fridge = P_sat(T_bath) (quasi-static), with
   C dT/dt = Q_leak + sum m_in (h_in - h_l) - L m_pumped (enthalpy balance; vapour holdup neglected).
-- `m_gas`: fridge gas (kg), only while the column is dry: an ideal gas pumped out of the gas volume. Its temperature
-  is the last bath temperature until the wall node (#39) supplies T_wall.
+- `m_gas`: fridge gas (kg). Dry: an ideal gas at `t_wall`, fed by wall boil-off and run-valve vapour, pumped out
+  (`wall.dry_gas_step`). Wet: the saturated vapour above the bath at `t_wall` (#39), so it carries over at both
+  handovers and the pressure does not jump.
 - `f_sep`: the separator pump flow (slm), a first-order lag on the set point.
+- `t_wall`: the wall node (#39, `wall.py`): nose, HX tubing and lower shell. Cools by boiling arriving liquid and,
+  weakly, by the run valve's vapour; warms by the dry-wall leak; sits in the bath when wet.
 
-All flows are >= 0 by construction; every kilogram is booked (magnet out = separator + column + dry gas changes +
-gas pumped through Main Return and Separator Return), which tests/test_greybox_physics.py checks.
+All flows are >= 0 by construction; every kilogram is booked (magnet out = separator + column + fridge gas changes +
+gas pumped through Main Return and Separator Return + gas vented by the fridge relief), which
+tests/test_greybox_physics.py and tests/test_greybox_wall.py check.
 
 Each subsystem is a small function so later sub-issues (#38-#42) can replace or wrap one piece.
 """
@@ -26,7 +30,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
-from . import column, helium
+from . import column, helium, wall
+from ..dataset.vapour import T_MAX, T_MIN, its90_t
 from .params import VALVE_KNOTS_TURNS, GreyBoxParams
 
 G = 9.80665
@@ -39,8 +44,13 @@ class State:
     m_sep: float          # kg
     m_col: float          # kg
     t_bath: float         # K
-    m_gas: float          # kg (dry column only)
+    m_gas: float          # kg (dry: the fridge gas; wet: the vapour above the bath)
     f_sep: float          # slm
+    t_wall: float | None = None   # K (#39); None: start in equilibrium with the bath
+
+    def __post_init__(self):
+        if self.t_wall is None:
+            self.t_wall = self.t_bath
 
 
 @dataclass(frozen=True)
@@ -73,6 +83,8 @@ class MinuteResult:
     separator_gas_kg: float
     run_kg: float
     bypass_kg: float
+    relief_kg: float = 0.0     # gas vented by the fridge relief (#39)
+    wall_boil_kg: float = 0.0  # liquid boiled off the warm wall (#39; part of main_pumped_kg or the fridge gas)
 
     @property
     def p_end_torr(self) -> float:
@@ -99,12 +111,18 @@ def column_volume_l(s: State) -> float:
 
 
 def dry_pressure_torr(m_gas: float, t_gas: float, p: GreyBoxParams) -> float:
-    return m_gas * helium.R_GAS * t_gas / (helium.M_HE * p.fridge_gas_volume_l * 1e-3) / PA
+    return wall.gas_pressure_torr(m_gas, t_gas, p)
 
 
 def fridge_pressure_torr(s: State, p: GreyBoxParams) -> float:
-    """P_sat(T_bath) when wet, the dry gas pressure otherwise."""
-    return helium.p_sat_torr(s.t_bath) if is_wet(s, p) else dry_pressure_torr(s.m_gas, s.t_bath, p)
+    """P_sat(T_bath) when wet, the dry gas pressure (ideal gas at T_wall) otherwise."""
+    return helium.p_sat_torr(s.t_bath) if is_wet(s, p) else dry_pressure_torr(s.m_gas, s.t_wall, p)
+
+
+def saturation_t_k(p_torr: float) -> float:
+    """its90_t clipped to the table (1.0-5.0 K)."""
+    lo, hi = helium.p_sat_torr(T_MIN), helium.p_sat_torr(T_MAX)
+    return float(its90_t(min(max(p_torr, lo), hi)))
 
 
 def nose_pct(v_col_l: float, p: GreyBoxParams) -> float:
@@ -195,6 +213,8 @@ class _Acc:
     s_eff: float = 0.0
     dp: float = 0.0
     f_sep: float = 0.0
+    relief: float = 0.0
+    wall_boil: float = 0.0
 
 
 def substep(s: State, th_rv: float, th_bv: float, th_gvb: float, d: Drive, dt: float, p: GreyBoxParams,
@@ -213,10 +233,12 @@ def substep(s: State, th_rv: float, th_bv: float, th_gvb: float, d: Drive, dt: f
 
     # valves: desired flows, then limited by the separator's liquid and the room left in the shell
     dp = valve_drop_pa(d.magnet_return_torr, p_fridge, v_col, p)
+    run_f, w_gas = (1.0, 0.0) if wet else wall.run_density_factor(s.t_wall, d.magnet_return_torr - p.du_torr, p)
+                                                           # vapour lock on a dry, warm coil (#39)
     m_rv = m_bv = 0.0
     if dp > 0.0:
         q = math.sqrt(helium.rho_l(p.sep_temp_k) * dp)
-        m_rv, m_bv = valve_cv_m2(th_rv, p.rv_cv_m2) * q, valve_cv_m2(th_bv, p.bv_cv_m2) * q
+        m_rv, m_bv = valve_cv_m2(th_rv, p.rv_cv_m2) * q * run_f, valve_cv_m2(th_bv, p.bv_cv_m2) * q
     out = m_rv + m_bv
     limit = min(s.m_sep / dt + liquid_nominal, max((column.V_MAX_L * 1e-3 * rho_c - s.m_col) / dt, 0.0))
     if out > limit:
@@ -234,7 +256,7 @@ def substep(s: State, th_rv: float, th_bv: float, th_gvb: float, d: Drive, dt: f
     magnet = gas + liquid_in
 
     # column and bath
-    pumped = _column(s, m_rv, m_bv, th_gvb, d, dt, p, wet, v_col)
+    pumped = _column(s, m_rv, m_bv, th_gvb, d, dt, p, wet, v_col, w_gas, acc)
 
     acc.magnet += magnet * dt
     acc.sep_gas += gas * dt
@@ -250,27 +272,20 @@ def substep(s: State, th_rv: float, th_bv: float, th_gvb: float, d: Drive, dt: f
 
 
 def _column(s: State, m_rv: float, m_bv: float, th_gvb: float, d: Drive, dt: float, p: GreyBoxParams,
-            wet: bool, v_col: float) -> float:
-    """Update the column liquid, bath temperature and dry gas; return the mass pumped (kg) in the sub-step."""
-    arriving = (m_rv + m_bv) * dt
+            wet: bool, v_col: float, w_gas: float = 0.0, acc: _Acc | None = None) -> float:
+    """Update the column liquid, bath temperature, wall and fridge gas; return the mass pumped (kg) in the sub-step.
+    `w_gas` is the gas fraction of the run-valve flow (vapour lock, #39)."""
+    acc = acc if acc is not None else _Acc()
+    m_vap = m_rv * w_gas                                   # run-valve vapour (kg/s); the rest arrives as liquid
+    m_rl = m_rv - m_vap
     if not wet:
-        if arriving > 0.0:                                 # liquid lands: the gas condenses into it, wet again
-            s.m_col += arriving + s.m_gas
-            s.m_gas = 0.0
-            return 0.0
-        t_gas = s.t_bath                                   # placeholder for T_wall (#39)
-        p_gas = dry_pressure_torr(s.m_gas, t_gas, p)
-        rate = pumping_speed_m3s(th_gvb, p_gas, d.pump_on, p) * t_gas / (p.fridge_gas_volume_l * 1e-3 *
-                                                                        p.pump_gas_temp_k)
-        m_new = s.m_gas * math.exp(-rate * dt)
-        pumped = s.m_gas - m_new
-        s.m_gas = m_new
-        return pumped
+        return _dry_column(s, m_rl + m_bv, m_vap, th_gvb, d, dt, p, acc)
 
     t = s.t_bath
+    arriving = (m_rv + m_bv) * dt                          # (no run-valve vapour when wet: m_vap = 0)
     p_liq = (d.magnet_return_torr - p.du_torr) * PA
     t_rv = p.sep_temp_k - p.hx_effectiveness * (p.sep_temp_k - t)
-    h_rv = arriving_enthalpy_j_kg(t_rv, p_liq) if m_rv > 0 else 0.0
+    h_rv = arriving_enthalpy_j_kg(t_rv, p_liq) if m_rl > 0 else 0.0
     h_bv = arriving_enthalpy_j_kg(p.sep_temp_k, p_liq) if m_bv > 0 else 0.0
 
     def mp(tk: float) -> float:
@@ -278,26 +293,85 @@ def _column(s: State, m_rv: float, m_bv: float, th_gvb: float, d: Drive, dt: flo
 
     hl = helium.h_l(t) * 1000.0
     lat = helium.latent(t) * 1000.0
-    c = s.m_col * helium.c_l(t) * 1000.0 + p.bath_c_min_j_per_k
     m0 = mp(t)
-    f = (heat_leak_w(v_col, p) + m_rv * (h_rv - hl) + m_bv * (h_bv - hl) - m0 * lat) / c
+    # the wall (#39): the environmental load lands on it; the wetted share f goes straight into the liquid, the dry
+    # share heats the wall node, which gives it to the liquid at the meniscus (g_bath) and to the exhaust leaving the
+    # bath (a weak gas exchange). Arriving liquid boils on a wall warmer than itself; that boil-off enters the bath
+    # as latent heat, so it leaves through the pumps.
+    f_wet = min(column.height_in(v_col) / p.wall_wet_height_in, 1.0)
+    q_env = heat_leak_w(v_col, p)
+    g_exh = p.wall_gas_effectiveness * m0 * wall.CP_GAS_J_KG_K if s.t_wall > t else 0.0
+    g = p.wall_g_bath_w_k + g_exh
+    t_arr = t_rv if m_rl >= m_bv else p.sep_temp_k
+    s.t_wall, boiled, q_g = wall.exchange(s.t_wall, t_arr, (1.0 - f_wet) * q_env, (m_rl + m_bv) * dt, dt, p, g, t)
+    acc.wall_boil += boiled
+    q_wall = q_g * p.wall_g_bath_w_k / g if g > 0.0 else 0.0
+    # heat capacity: liquid, a floor, and the vapour holdup (warming the bath evaporates liquid into the gas volume)
+    dhold = wall.holdup_kg(helium.dpsat_dt_torr(t), s.t_wall, p)
+    c = s.m_col * helium.c_l(t) * 1000.0 + p.bath_c_min_j_per_k + lat * dhold
+    q = (f_wet * q_env + q_wall + m_rl * (h_rv - hl) + m_bv * (h_bv - hl)
+         + m_vap * wall.boil_energy_j_kg(s.t_wall, t) + boiled * lat / dt)
+    f = (q - m0 * lat) / c
     dmp = (mp(t + 1e-3) - m0) / 1e-3
     fprime = -(dmp * lat + (m_rv + m_bv) * helium.c_l(t) * 1000.0) / c
     t_new = t + dt * f / (1.0 - dt * fprime)              # linearly implicit Euler: stable for the stiff pumping
+    vent = 0.0
+    t_rel = wall.relief_t_k(p.relief_torr)
+    if t_new > t_rel:                                      # the relief holds the pressure: the excess heat boils
+        vent = c * (t_new - t_rel) / lat                   # liquid out through it
+        t_new = t_rel
     s.t_bath = min(max(t_new, 1.0), 5.0)
 
     pumped = mp(s.t_bath) * dt
-    m_col = s.m_col + arriving - pumped
+    gas = wall.holdup_kg(helium.p_sat_torr(s.t_bath), s.t_wall, p)
+    if d.pump_on and gas < s.m_gas:                        # vapour the space no longer holds goes to the pumps, not
+        pumped += s.m_gas - gas                            # back into the liquid: no rise with the valves shut
+    total = s.m_col + arriving + s.m_gas                   # what the column and the gas hold before the outflows
+    m_col = total - pumped - vent - gas
     if m_col > p.wet_threshold_kg:
-        s.m_col = m_col
+        s.m_col, s.m_gas = m_col, gas
+        acc.relief += vent
         return pumped
-    # the column runs dry: what is left boils off; the vapour holdup at this moment is the last liquid's
-    available = s.m_col + arriving
-    p_sat = helium.p_sat_torr(s.t_bath)
-    holdup = min(p_sat * PA * p.fridge_gas_volume_l * 1e-3 * helium.M_HE / (helium.R_GAS * s.t_bath), available)
+    # the column runs dry: the vapour above it becomes the dry gas (same mass, so the same pressure); a remainder
+    # boils off through the pumps (into the gas with them off), a deficit (pumped more than there was) comes off the
+    # outflows, then the gas
     s.m_col = 0.0
-    s.m_gas += holdup
-    return available - holdup
+    if m_col >= 0.0:
+        if d.pump_on:
+            pumped += m_col
+        else:
+            gas += m_col
+    else:
+        short = -m_col
+        cut = min(pumped, short)
+        pumped, short = pumped - cut, short - cut
+        cut = min(vent, short)
+        vent, short = vent - cut, short - cut
+        gas = max(gas - short, 0.0)
+    s.m_gas = gas
+    acc.relief += vent
+    return pumped
+
+
+def _dry_column(s: State, m_liq: float, m_vap: float, th_gvb: float, d: Drive, dt: float, p: GreyBoxParams,
+                acc: _Acc) -> float:
+    """Dry column: arriving liquid (`m_liq`, kg/s) first boils on the warm wall; only what is left collects. The
+    boiled gas and the run valve's vapour (`m_vap`) feed the fridge gas at T_wall, which the pumps take."""
+    liquid = s.m_col + m_liq * dt                          # a sub-threshold remainder still sits on the wall
+    q_in = heat_leak_w(0.0, p) - wall.gas_cooling_w(m_vap, s.t_wall, p)   # the whole environmental load
+    s.t_wall, boiled, _ = wall.exchange(s.t_wall, p.sep_temp_k, q_in, liquid, dt, p)
+    acc.wall_boil += boiled
+    s_eff = pumping_speed_m3s(th_gvb, dry_pressure_torr(s.m_gas, s.t_wall, p), d.pump_on, p)
+    gas, pumped = wall.dry_gas_step(s.m_gas, m_vap + boiled / dt, s.t_wall, s_eff, dt, p)
+    gas_max = wall.holdup_kg(p.relief_torr, s.t_wall, p)
+    if gas > gas_max:                                      # the relief vents what the pumps cannot take
+        acc.relief += gas - gas_max
+        gas = gas_max
+    s.m_gas = gas
+    s.m_col = liquid - boiled
+    if s.m_col > p.wet_threshold_kg:                       # wet from the next sub-step: the bath starts at the
+        s.t_bath = saturation_t_k(dry_pressure_torr(gas, s.t_wall, p))  # saturation temperature of the gas
+    return pumped
 
 
 def advance_minute(state: State, d: Drive, p: GreyBoxParams) -> MinuteResult:
@@ -315,4 +389,5 @@ def advance_minute(state: State, d: Drive, p: GreyBoxParams) -> MinuteResult:
     return MinuteResult(state=s, p_sub_torr=p_sub, v_sub_l=v_sub, main_return_slm=slm(acc.main / 60.0),
                         separator_return_slm=acc.f_sep / 60.0, q_leak_w=acc.q / 60.0, s_eff_lmin=acc.s_eff / 60.0,
                         valve_dp_torr=acc.dp / 60.0 / PA, magnet_out_kg=acc.magnet, main_pumped_kg=acc.main,
-                        separator_gas_kg=acc.sep_gas, run_kg=acc.run, bypass_kg=acc.byp)
+                        separator_gas_kg=acc.sep_gas, run_kg=acc.run, bypass_kg=acc.byp, relief_kg=acc.relief,
+                        wall_boil_kg=acc.wall_boil)

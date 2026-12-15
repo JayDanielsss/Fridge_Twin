@@ -65,8 +65,9 @@ def test_curve_inverts():
 # --------------------------------------------------------------------------- thermometers
 
 
-def _dry_target(name, t_bath=1.4, exh=10 * SLM, sep=20 * SLM, t_baf=200.0):
-    return dry_node_temperature(next(s for s in SENSORS if s.name == name), M, t_bath, exh, sep, t_baf)
+def _dry_target(name, t_bath=1.4, exh=10 * SLM, sep=20 * SLM, t_baf=200.0, t_wall=30.0):
+    """A dry sensor's node; the wall node (#39) at `t_wall`, the exhaust leaving a wet column at the bath."""
+    return dry_node_temperature(next(s for s in SENSORS if s.name == name), M, t_bath, exh, sep, t_baf, t_wall)
 
 
 def test_submerged_sensor_reads_the_curve_at_bath_temperature():
@@ -85,14 +86,14 @@ def test_a_sensor_uncovered_by_a_falling_column_relaxes_with_its_lag():
     assert tau > 0
     th = Thermometers(t_local={n: 1.4 for n in NAMES}, t_baf=200.0)
     v_wet = column.MARK_VOLUME_L[name] + 0.1
-    th, _ = advance(th, [v_wet] * 12, 1.4, 10 * SLM, 20 * SLM, 5.0, M)
+    th, _ = advance(th, [v_wet] * 12, 1.4, 10 * SLM, 20 * SLM, 5.0, M, t_wall=30.0)
     assert th.t_local[name] == 1.4
     target = _dry_target(name)
     assert target > 1.4
     v_dry = column.MARK_VOLUME_L[name] - 0.1
     temps = []
     for _ in range(5):
-        th, ohm = advance(th, [v_dry] * 12, 1.4, 10 * SLM, 20 * SLM, 5.0, M)
+        th, ohm = advance(th, [v_dry] * 12, 1.4, 10 * SLM, 20 * SLM, 5.0, M, t_wall=30.0)
         temps.append(th.t_local[name])
     expected = target + (1.4 - target) * math.exp(-60.0 / tau)
     assert temps[0] == pytest.approx(expected, rel=1e-9)
@@ -105,10 +106,12 @@ def test_more_nose_exhaust_cools_a_dry_sensor():
         assert _dry_target(name, exh=100 * SLM) < _dry_target(name, exh=5 * SLM)
 
 
-def test_wall_sensor_placeholder_is_bath_plus_an_offset():
-    """Until the wall node (#39): bath temperature plus a fitted offset (that the exhaust flow shrinks)."""
-    assert _dry_target("heat_ex_bottom", t_bath=1.4) > 1.4
-    assert _dry_target("heat_ex_bottom", t_bath=1.4, exh=1e6 * SLM) == pytest.approx(1.4, abs=0.01)
+def test_dry_wall_sensor_mixes_the_wall_node_with_the_exhaust():
+    """#39 replaced #38's placeholder (bath + offset): the wall node T_wall mixed with the nose exhaust."""
+    assert _dry_target("heat_ex_bottom", exh=0.0, t_wall=30.0) == pytest.approx(30.0)      # no exhaust: the wall
+    assert 1.4 < _dry_target("heat_ex_bottom", t_wall=30.0) < 30.0
+    assert _dry_target("heat_ex_bottom", exh=1e6 * SLM, t_wall=30.0) == pytest.approx(1.4, abs=0.01)
+    assert _dry_target("heat_ex_bottom", t_wall=1.4) == pytest.approx(1.4)                  # a wall in the bath
 
 
 def test_baffle_top_follows_the_baffle_node():

@@ -13,12 +13,14 @@ outputs/greybox/resistor_curves.csv), and it inverts in closed form. Separator B
 `T_local` of a sensor:
 - submerged (the column at or above the sensor's mark): the bath temperature, at once;
 - dry: a first-order lag (time constant `tau_s`) toward a nearby node, a gas-cooled node (baffle.py) per sensor:
-  - Ann-Plate Top, Heat-Ex Bottom, Heat-Ex Top: `wall_temperature`, the placeholder for the wall node `T_wall` (#39):
-    the bath temperature plus an offset, `G (300 K - T_bath) / (G + c_p m_exhaust)`, that the nose exhaust shrinks.
-    (A constant offset cannot fit: dry Heat-Ex Top sits near 8 K in a fill's ~100 slm exhaust and near 100 K in a
-    ~2 slm hold.) The exhaust leaves the bath at T_bath.
-  - Separator Top, Separator Bottom (on the separator's outside wall): the same node, also cooled with a fitted weight
-    by the separator gas at the separator temperature (2.5 K): "separator mixed with the nose exhaust".
+  - Ann-Plate Top, Heat-Ex Bottom, Heat-Ex Top: `wall_temperature`, the wall node `T_wall` (#39) mixed with the
+    nose-exhaust temperature, `(G T_wall + c_p w m_exhaust T_exhaust) / (G + c_p w m_exhaust)`: the sensor sits on
+    the wall and the exhaust streams past it. The exhaust leaves the bath at T_bath while the column is wet, the wall
+    at T_wall when dry. (#38 fitted G against a 300 K source standing in for the wall; with T_wall as the source,
+    G, the weight and the 2-3 h lags are #41's to refit: the wall's heat capacity now carries most of that lag.)
+  - Separator Top, Separator Bottom (on the separator's outside wall): conduction from the top flange, cooled with a
+    fitted weight by the separator gas at the separator temperature (2.5 K) and by the nose exhaust: "separator
+    mixed with the nose exhaust".
   - Baffle Top: the baffle node `T_baf` itself (its heat capacity is the lag).
 
 `T_local` and `T_baf` live in `Thermometers`, beside the liquid physics state: nothing in the bath or pressure
@@ -124,22 +126,25 @@ class Thermometers:
     t_baf: float                     # baffle node (K), state 5 of the spec
 
 
-def wall_temperature(t_bath: float, exhaust_kg_s: float, c: SensorCurve, t_top_k: float = baffle.T_TOP_K) -> float:
-    """Placeholder for the wall node T_wall (#39), per sensor: the bath temperature plus a fitted offset, which the
-    nose exhaust (leaving the bath at T_bath) shrinks. #39 replaces this with T_wall mixed with the exhaust."""
-    return equilibrium_of(c.g_w_per_k, t_top_k, ((c.w_exhaust * exhaust_kg_s, t_bath),))[0]
+def wall_temperature(t_wall: float, t_exhaust: float, exhaust_kg_s: float, c: SensorCurve) -> float:
+    """A dry wall sensor's node (#39): the wall node T_wall mixed with the nose exhaust streaming past (weight G
+    against c_p w m_exhaust)."""
+    return equilibrium_of(c.g_w_per_k, t_wall, ((c.w_exhaust * exhaust_kg_s, t_exhaust),))[0]
 
 
 def dry_node_temperature(s: Sensor, m: ResistorModel, t_bath: float, exhaust_kg_s: float, sep_kg_s: float,
-                         t_baf: float) -> float:
-    """The temperature a dry sensor relaxes toward (K)."""
+                         t_baf: float, t_wall: float | None = None, t_exhaust: float | None = None) -> float:
+    """The temperature a dry sensor relaxes toward (K). `t_wall` defaults to the bath (a wall in equilibrium with
+    it), `t_exhaust` to the bath (the exhaust leaves a wet column at T_bath)."""
     c = m.curves[s.name]
+    t_wall = t_bath if t_wall is None else t_wall
+    t_exhaust = t_bath if t_exhaust is None else t_exhaust
     if s.node == "baffle":
         return t_baf
     if s.node == "wall":
-        return wall_temperature(t_bath, exhaust_kg_s, c, m.baffle.t_top_k)
+        return wall_temperature(t_wall, t_exhaust, exhaust_kg_s, c)
     return equilibrium_of(c.g_w_per_k, m.baffle.t_top_k,
-                          ((c.w_sep * sep_kg_s, m.baffle.t_sep_k), (c.w_exhaust * exhaust_kg_s, t_bath)))[0]
+                          ((c.w_sep * sep_kg_s, m.baffle.t_sep_k), (c.w_exhaust * exhaust_kg_s, t_exhaust)))[0]
 
 
 def _clip_t(t: float) -> float:
@@ -147,7 +152,7 @@ def _clip_t(t: float) -> float:
 
 
 def reset_thermometers(obs: dict, t_bath: float, v_col_l: float, exhaust_kg_s: float, sep_kg_s: float,
-                       m: ResistorModel) -> Thermometers:
+                       m: ResistorModel, t_wall: float | None = None, t_exhaust: float | None = None) -> Thermometers:
     """From the first minute (spec *Reset*): submerged sensors at the bath temperature; dry ones inverted from their
     reading; T_baf inverted from Baffle Top. A missing or unusable reading starts at its dry node's equilibrium."""
     def inverted(s: Sensor) -> float:
@@ -167,24 +172,26 @@ def reset_thermometers(obs: dict, t_bath: float, v_col_l: float, exhaust_kg_s: f
         else:
             t = inverted(s)
             if math.isnan(t):
-                t = dry_node_temperature(s, m, t_bath, exhaust_kg_s, sep_kg_s, t_baf)
+                t = dry_node_temperature(s, m, t_bath, exhaust_kg_s, sep_kg_s, t_baf, t_wall, t_exhaust)
         t_local[s.name] = t
     return Thermometers(t_local=t_local, t_baf=t_baf)
 
 
 def advance(th: Thermometers, v_sub_l: list, t_bath: float, exhaust_kg_s: float, sep_kg_s: float, dt: float,
-            model: ResistorModel) -> tuple[Thermometers, dict]:
-    """Advance the thermometers over one minute of sub-steps (column volume per sub-step, flows and bath temperature
-    for the minute); return the new state and the minute-mean reading of every sensor channel (Ohm)."""
+            model: ResistorModel, t_wall: float | None = None, t_exhaust: float | None = None
+            ) -> tuple[Thermometers, dict]:
+    """Advance the thermometers over one minute of sub-steps (column volume per sub-step, flows, bath and wall
+    temperatures for the minute); return the new state and the minute-mean reading of every sensor channel (Ohm)."""
     m, curves = model, model.curves
     t_local, t_baf = dict(th.t_local), th.t_baf
-    dry = {s.name: dry_node_temperature(s, m, t_bath, exhaust_kg_s, sep_kg_s, t_baf) for s in SENSORS
-           if s.node != "baffle"}
+    t_exh = t_bath if t_exhaust is None else t_exhaust
+    dry = {s.name: dry_node_temperature(s, m, t_bath, exhaust_kg_s, sep_kg_s, t_baf, t_wall, t_exh)
+           for s in SENSORS if s.node != "baffle"}
     decay = {n: (math.exp(-dt / curves[n].tau_s) if curves[n].tau_s > 0 else 0.0) for n in dry}
     baf_mark = SENSOR["baffle_top"].mark_l
     sums = dict.fromkeys(t_local, 0.0)
     for v in v_sub_l:
-        t_baf = t_bath if v >= baf_mark else baffle.step(t_baf, sep_kg_s, exhaust_kg_s, t_bath, dt, m.baffle)
+        t_baf = t_bath if v >= baf_mark else baffle.step(t_baf, sep_kg_s, exhaust_kg_s, t_exh, dt, m.baffle)
         for s in SENSORS:
             n = s.name
             if v >= s.mark_l:
