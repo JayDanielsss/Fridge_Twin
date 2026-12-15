@@ -20,6 +20,7 @@ from . import column, helium
 from .manifold import ReturnSide
 from .params import GreyBoxParams, load_params
 from .physics import Drive, State, advance_minute, column_volume_l, nose_pct
+from .resistors import SENSORS, ResistorModel, advance as advance_thermometers, load_model, reset_thermometers
 
 # What the physics computes now.
 PHYSICS_CHANNELS = (
@@ -27,12 +28,10 @@ PHYSICS_CHANNELS = (
     "obs__nose_lhe_pct", "obs__fridge_1000_torr", "obs__fridge_100_torr",
     "obs__separator_return_slm", "obs__main_return_slm",
     "obs__separator_return_torr", "obs__return_manifold_psi", "obs__main_return_1_psi",   # #40 return side
+    *(s.channel for s in SENSORS),                                      # #38 level resistors (resistors.py)
 )
-# Recorded value of the minute until a later sub-issue models them. Remove entries as they are built.
-PLACEHOLDER_CHANNELS = (
-    "obs__ann_plate_top_ohm", "obs__heat_ex_bottom_ohm", "obs__heat_ex_top_ohm",   # #38 resistors + #39 wall node
-    "obs__separator_bottom_ohm", "obs__separator_top_ohm", "obs__baffle_top_ohm",  # #38 resistors + baffle node
-)
+# Recorded value of the minute until a later sub-issue models them: none left after #38 and #40.
+PLACEHOLDER_CHANNELS: tuple[str, ...] = ()
 # Replayed context: nothing the fridge does changes them in phase 1 (design: *Replayed context channels*).
 REPLAYED_CHANNELS = ("obs__magnet_return_slm", "obs__magret_bypass_return_slm", "obs__ivc_torr")
 
@@ -40,6 +39,7 @@ FRIDGE_100_PIN_TORR = 125.234      # the value Fridge/100 pins at in L06-L08 (da
 HEATEX_TOP_WET_OHM = 1400.0        # labels Params.wet_ohm (Heat-Ex Top has no temperature table, ADR-0006)
 MAGNET_RETURN_FALLBACK_TORR = 781.6  # train median of ctx__magnet_return_torr, for gaps before any reading
 DEFAULT_T_BATH_K = 1.6             # when the first minute's fridge pressure is missing
+SLM_KG_S = helium.RHO_STP_G_L / 60.0 / 1000.0   # kg/s per slm
 
 
 def wet_threshold_ohm(t_bath: float) -> float:
@@ -80,9 +80,14 @@ def _nan0(v) -> float:
 class GreyBoxBackend:
     name = "greybox"
 
-    def __init__(self, params: GreyBoxParams | None = None, params_path: Path | None = None):
-        """`params` wins; else `params_path` (default outputs/greybox/params.json) if it exists; else the priors."""
+    def __init__(self, params: GreyBoxParams | None = None, params_path: Path | None = None,
+                 resistors: ResistorModel | None = None, resistors_path: Path | None = None):
+        """`params` wins; else `params_path` (default outputs/greybox/params.json) if it exists; else the priors.
+        Likewise `resistors`, else `resistors_path` (default outputs/greybox/resistor_curves.csv), else the
+        built-in curves."""
         self.params = params if params is not None else load_params(params_path)
+        self.resistors = resistors if resistors is not None else load_model(resistors_path)
+        self.thermometers = None
         self.episode: Episode | None = None
         self.state: State | None = None
         self.valves: dict[str, float] = {}
@@ -112,6 +117,8 @@ class GreyBoxBackend:
                            f_sep=_nan0(obs.get("obs__separator_return_slm")))
         self.valves = {"rv": _nan0(obs.get("act__rv_pos_turns")), "bv": _nan0(obs.get("act__bv_pos_turns")),
                        "gvb": _nan0(obs.get("act__gvb_pos_turns"))}
+        self.thermometers = reset_thermometers(obs, t, v, _nan0(obs.get("obs__main_return_slm")) * SLM_KG_S,
+                                               self.state.f_sep * SLM_KG_S, self.resistors)
         mag = episode.context_at(0)["magnet_return_torr"]
         self.last_magnet_torr = MAGNET_RETURN_FALLBACK_TORR if math.isnan(mag) else mag
         self.returns.reset(obs)
@@ -146,6 +153,9 @@ class GreyBoxBackend:
         })
         obs.update(self.returns.step(r.main_return_slm, r.separator_return_slm, recorded, mag))
         s = r.state
+        self.thermometers, ohm = advance_thermometers(self.thermometers, r.v_sub_l, s.t_bath, r.main_pumped_kg / 60.0,
+                                                      r.separator_gas_kg / 60.0, 60.0 / n, self.resistors)
+        obs.update(ohm)
         extras = {"m_sep_kg": s.m_sep, "m_col_kg": s.m_col, "v_col_l": r.v_col_l, "t_bath_k": s.t_bath,
                   "m_gas_kg": s.m_gas, "f_sep_slm": s.f_sep, "p_end_torr": r.p_end_torr,
                   "magnet_out_kg": r.magnet_out_kg, "main_pumped_kg": r.main_pumped_kg,
@@ -153,5 +163,8 @@ class GreyBoxBackend:
                   "q_leak_w": r.q_leak_w, "s_eff_lmin": r.s_eff_lmin, "valve_dp_torr": r.valve_dp_torr,
                   "column_height_in": column.height_in(r.v_col_l)}
         extras.update(self.returns.extras)
+        extras.update({f"t_{k}_k": v for k, v in self.thermometers.t_local.items()}, t_baf_k=self.thermometers.t_baf,
+                      sat_nose_lhe_pct_high=float(obs["obs__nose_lhe_pct"] >= 100.0),     # flagged as the dataset
+                      sat_nose_lhe_pct_low=float(obs["obs__nose_lhe_pct"] <= 0.0))        # does (saturation.py)
         lhe = r.magnet_out_kg / helium.RHO_DRAW_KG_M3 * 1000.0
         return StepOutput(obs={c: float(obs[c]) for c in OBS_CHANNELS}, lhe_drawn=lhe, extras=extras)
