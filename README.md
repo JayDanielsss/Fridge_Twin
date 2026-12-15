@@ -61,7 +61,11 @@ and with `--save` writes to `review.csv` everything the window can: `--start`/`-
 .venv/bin/python -m fridge_twin.dataset                # L06-L08 -> outputs/dataset/
 .venv/bin/python -m fridge_twin.dataset --loads L07 --out /tmp/l07   # quick partial build
 .venv/bin/python -m fridge_twin.dataset --ask-rag      # also ask the ELOG RAG the set-point / nose-probe questions (cached)
+.venv/bin/python -m fridge_twin.dataset --no-review    # the detector's raw labels, ignoring the label review
 ```
+
+The label review (`outputs/labels/plots/review.csv`, or `--review PATH`) is applied by default, as in
+`python -m fridge_twin.labels`, so the dataset's fills and episodes match `outputs/labels/`. Run the labels first.
 
 Writes `train.parquet` (L06 + L07) and `test.parquet` (L08): every minute of each load, US Central, with
 column groups `act__` (actions), `ctx__` (replayed context), `obs__` (candidate observations), `der__` (derived from them, e.g. bath temperature; never an observation), `phys__`
@@ -135,3 +139,45 @@ in this order, on a machine that has the source data (`../Data_Analaysis`):
 ```
 
 Each step reads the one before it. How generated inputs reach a fresh clone without the 2024 data is open: see #25.
+
+## Fill-twin environment (phase 1, issue #5)
+
+```bash
+.venv/bin/python -m fridge_twin.env --list                       # episode ids per split
+.venv/bin/python -m fridge_twin.env --episode E003               # replay backend + operator policy -> outputs/env/
+.venv/bin/python -m fridge_twin.env --episode E003 --policy random --seed 1
+.venv/bin/python -m fridge_twin.env --episode E027 --setpoint 1.9 --out /tmp/env
+```
+
+Writes `<episode>_<policy>.parquet` (one row per minute: the observations, context, applied actions, LHe drawn,
+magnet bookkeeping, fail states, disturbances, interlock trips and reward parts) and `<episode>_<policy>.md` (summary).
+
+In code:
+
+```python
+from fridge_twin.env import DatasetEpisodes, EnvConfig, FillEnv, ReplayBackend, ReplayPolicy
+eps = DatasetEpisodes("outputs/dataset")
+env = FillEnv(ReplayBackend(), eps, EnvConfig.from_constants("outputs/actuators/constants.csv"))
+obs, info = env.reset(options={"episode": "E003", "setpoint_k": 1.8})
+obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+```
+
+- **Step**: 1 minute. **Actions** (`Dict`): `run_valve`, `bypass_valve` (absolute targets, 0-3 turns), `separator`
+  (index into 0/7/10/15/20/25/30/40 slm), `gv_mode` (0 = PID, 1 = manual) and `gv_value` (the PID's fridge-pressure
+  set point in Torr, or the manual position in turns, 0-0.28). Valves move to their targets at the #4 drive speed; the
+  PID runs inside the environment (provisional gains in `PIDConfig`).
+- **Observations** (`Dict`): `obs` (the 20 ADR-0003 channels), `ctx` (the magnet level corrected by bookkeeping, magnet return
+  pressure, MagRet opening, pump state, gate valve, magnet fill) and `setpoint_k`. The non-causal set-point columns
+  of the dataset are never exposed.
+- **Twins** implement `TwinBackend` (`reset(episode) -> obs`, `step(StepInput) -> StepOutput(obs, lhe_drawn)`).
+  `ReplayBackend` returns the recorded minutes whatever the action; `ReplayPolicy` commands what the operator commanded.
+- **Interlocks** (configurable, defaults from #4): Heat-Ex Top on (caps the bypass at 0.5 turns while Heat-Ex Top is wet),
+  fill timer off. A trip is reported in `info["interlock_tripped"]` and is not a fail state.
+- **Fail states**: overfill (top-up: Heat-Ex Top goes wet; cold fill: Heat-Ex Top wet with a valve open for more than
+  15 min) and target warm (nose dry and Ann-Plate Top ≤ 1022 Ω with NH3 loaded, after the target was cold) end
+  the episode. Nose dry (≤ 1 %) and fill stall (Ann-Plate Top not wet 45 min after opening) are penalised, and the
+  episode goes on. Boil-off cooling (separator 0, a valve ≥ 0.9 turns) is a recovery mode: entering a dry nose is
+  penalised, being in boil-off cooling is not. Why each rule: ADR-0009.
+- `info` also has `lhe_drawn`, `magnet_level_bookkept` (recorded − (agent draw − operator draw)), `fault_labels`
+  (fail states, disturbances, interlocks) and `reward_parts`. Disturbances are replayed from the recording;
+  `DisturbanceSchedule.inject` is phase 2.
