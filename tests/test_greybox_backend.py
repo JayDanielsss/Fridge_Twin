@@ -16,6 +16,11 @@ from fridge_twin.greybox.params import GreyBoxParams, save_params
 from .test_env import BASE, act, episode, frame
 
 BACKENDS = {"replay": ReplayBackend, "greybox": GreyBoxBackend}
+try:                                   # the black-box twin (#7) needs the optional torch extra
+    from fridge_twin.blackbox.backend import BlackBoxBackend
+    BACKENDS["blackbox"] = BlackBoxBackend
+except ImportError:
+    pass
 
 
 def synthetic_episodes():
