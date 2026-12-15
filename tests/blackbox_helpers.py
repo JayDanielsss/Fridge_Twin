@@ -66,9 +66,9 @@ def bb_dataset(tmp_path, n_episodes=5, n=200):
     """A train.parquet of small episodes: hold, top-ups, a cold fill and a boil-off."""
     frames, start = [], pd.Timestamp("2024-06-06 00:00")
     for i in range(n_episodes):
-        kw = {"fill_at": 120} if i % 2 == 0 else {}
+        kw = {"fill_at": int(n * 0.6)} if i % 2 == 0 else {}
         if i == 1:
-            kw = {"fill_at": 100, "fill_type": "cold_fill", "boiloff_at": 20}
+            kw = {"fill_at": n // 2, "fill_type": "cold_fill", "boiloff_at": 10, "boiloff_len": n // 2 - 20}
         frames.append(bb_frame(n=n, episode_id=f"E{901 + i}", load="L06" if i < 2 else "L07",
                                start=str(start + pd.Timedelta(days=i)), seed=i, **kw))
     d = pd.concat(frames)
