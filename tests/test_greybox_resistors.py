@@ -122,6 +122,42 @@ def test_baffle_top_follows_the_baffle_node():
     assert lo <= ohm["obs__baffle_top_ohm"] <= hi                    # the minute mean of the moving node
 
 
+# --------------------------------------------------------------------------- separator node (Top and Bottom)
+
+
+def test_separator_sensors_share_one_node_with_their_own_curves():
+    th = Thermometers(t_local={n: 50.0 for n in NAMES}, t_baf=200.0, t_sep=40.0)
+    th, ohm = advance(th, [1.0] * 12, 1.4, 30 * SLM, 20 * SLM, 5.0, M)
+    assert th.t_local["separator_top"] == th.t_local["separator_bottom"] == th.t_sep
+    for name in ("separator_top", "separator_bottom"):
+        lo, hi = sorted((M.curves[name].r_ohm(40.0), M.curves[name].r_ohm(th.t_sep)))
+        assert lo <= ohm[f"obs__{name}_ohm"] <= hi                     # each through its own curve
+    target = _dry_target("separator_top", exh=30 * SLM, sep=20 * SLM)
+    assert target == _dry_target("separator_bottom", exh=30 * SLM, sep=20 * SLM)
+    assert th.t_sep == pytest.approx(target + (40.0 - target) * math.exp(-60.0 / M.separator.tau_s), rel=1e-9)
+
+
+def test_overfilled_liquid_reads_the_bath_at_a_covered_separator_sensor():
+    """Jay: the fridge was sometimes overfilled past the separator, so the separator sensors keep a wet path."""
+    th = Thermometers(t_local={n: 50.0 for n in NAMES}, t_baf=200.0, t_sep=50.0)
+    between = 0.5 * (column.MARK_VOLUME_L["separator_bottom"] + column.MARK_VOLUME_L["separator_top"])
+    th, ohm = advance(th, [between] * 12, 1.6, 10 * SLM, 20 * SLM, 5.0, M)
+    assert th.t_local["separator_bottom"] == 1.6 and th.t_local["separator_top"] == th.t_sep > 1.6
+    assert ohm["obs__separator_bottom_ohm"] == pytest.approx(M.curves["separator_bottom"].r_ohm(1.6), rel=1e-12)
+    above = column.MARK_VOLUME_L["separator_top"] + 0.1
+    th, _ = advance(th, [above] * 12, 1.6, 10 * SLM, 20 * SLM, 5.0, M)
+    assert th.t_local["separator_top"] == th.t_local["separator_bottom"] == th.t_sep == 1.6
+    th, _ = advance(th, [between - 2.0] * 12, 1.6, 10 * SLM, 20 * SLM, 5.0, M)      # uncovered: both relax together
+    assert 1.6 < th.t_local["separator_top"] == th.t_local["separator_bottom"]
+
+
+def test_the_separator_gas_and_the_exhaust_cool_the_separator_node_as_fitted():
+    n = M.separator
+    assert n.w_exhaust > 0.0 and n.w_sep >= 0.0
+    assert _dry_target("separator_top", exh=100 * SLM) < _dry_target("separator_top", exh=5 * SLM)
+    assert _dry_target("separator_top", sep=40 * SLM) <= _dry_target("separator_top", sep=10 * SLM)
+
+
 # --------------------------------------------------------------------------- baffle node
 
 
@@ -185,6 +221,7 @@ def test_reset_sets_dry_sensors_from_their_readings_and_wet_ones_to_the_bath():
     assert th.t_local["heat_ex_bottom"] == t_bath and th.t_local["ann_plate_top"] == t_bath
     assert th.t_local["heat_ex_top"] == pytest.approx(M.curves["heat_ex_top"].t_k(1150.0))
     assert th.t_local["separator_top"] == pytest.approx(M.curves["separator_top"].t_k(1050.0))
+    assert th.t_local["separator_bottom"] == th.t_sep == th.t_local["separator_top"]      # one node, from Top
     assert th.t_baf == pytest.approx(M.curves["baffle_top"].t_k(1007.0))
 
 
@@ -216,6 +253,7 @@ def test_model_csv_round_trip_and_fallback(tmp_path):
     for name in NAMES:
         assert m2.curves[name] == M.curves[name]
     assert m2.baffle == M.baffle
+    assert m2.separator == M.separator
     assert load_model(tmp_path / "none.csv") == DEFAULT_MODEL
     assert GreyBoxBackend(resistors_path=path).resistors == m2
 
@@ -245,3 +283,8 @@ def test_fit_on_train_matches_the_built_in_curves(tmp_path):
             assert fitted.curves[name].r_ohm(t) == pytest.approx(M.curves[name].r_ohm(t), rel=2e-3), (name, t)
     hx = table.set_index("sensor").loc["heat_ex_bottom"]
     assert hx.wet_minutes > 1000 and hx.wet_rms_ohm < 25.0
+    n, f = M.separator, fitted.separator
+    assert f.g_w_per_k == pytest.approx(n.g_w_per_k, rel=2e-3) and f.tau_s == n.tau_s
+    assert f.w_sep == pytest.approx(n.w_sep, abs=2e-3) and f.w_exhaust == n.w_exhaust
+    sep = table.set_index("sensor").loc[["separator_top", "separator_bottom"]]
+    assert (sep.dry_rms_ohm < [36.0, 1.0]).all()           # no worse than the two separate nodes (33.3, 0.90)

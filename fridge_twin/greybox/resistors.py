@@ -18,13 +18,15 @@ outputs/greybox/resistor_curves.csv), and it inverts in closed form. Separator B
     the wall and the exhaust streams past it. The exhaust leaves the bath at T_bath while the column is wet, the wall
     at T_wall when dry. (#38 fitted G against a 300 K source standing in for the wall; with T_wall as the source,
     G, the weight and the 2-3 h lags are #41's to refit: the wall's heat capacity now carries most of that lag.)
-  - Separator Top, Separator Bottom (on the separator's outside wall): conduction from the top flange, cooled with a
-    fitted weight by the separator gas at the separator temperature (2.5 K) and by the nose exhaust: "separator
-    mixed with the nose exhaust".
+  - Separator Top, Separator Bottom: one shared node (`SeparatorNode`, Jay 2026-12-14: the two sit so close on the
+    separator's outside wall that they are one thermal place). Conduction from the top flange, cooled by the
+    separator gas at the separator temperature (2.5 K) and, where the fit needs it, by the nose exhaust going past
+    the separator wall. Each sensor keeps its own R(T) curve (Separator Bottom has its own scale) and its own wet
+    path: liquid overfilled past the separator still reads the bath at a covered sensor.
   - Baffle Top: the baffle node `T_baf` itself (its heat capacity is the lag).
 
-`T_local` and `T_baf` live in `Thermometers`, beside the liquid physics state: nothing in the bath or pressure
-balance depends on them, so the physics core is unchanged. The model's parameters load from
+`T_local`, `T_baf` and the separator node `t_sep` live in `Thermometers`, beside the liquid physics state: nothing in
+the bath or pressure balance depends on them, so the physics core is unchanged. The model's parameters load from
 outputs/greybox/resistor_curves.csv when it exists, else `DEFAULT_MODEL` (the same fit, rounded, from 2026-12-14).
 """
 
@@ -90,17 +92,37 @@ class SensorCurve:
 
 
 @dataclass(frozen=True)
+class SeparatorNode:
+    """The one thermal node Separator Top and Bottom share when dry: a gas-cooled node (baffle.py) with conduction
+    `g_w_per_k` from the top flange, the separator gas at weight `w_sep` and the nose exhaust at weight `w_exhaust`,
+    and the sensors' lag `tau_s` toward its equilibrium (s; 0 = at once)."""
+    g_w_per_k: float = 0.01
+    w_sep: float = 1.0
+    w_exhaust: float = 0.0
+    tau_s: float = 300.0
+
+    def __post_init__(self):
+        if self.g_w_per_k <= 0 or min(self.w_sep, self.w_exhaust, self.tau_s) < 0:
+            raise ValueError("separator node: G > 0, weights and lag >= 0")
+
+
+@dataclass(frozen=True)
 class ResistorModel:
     curves: dict = field(default_factory=dict)          # sensor name -> SensorCurve
     baffle: BaffleNode = BaffleNode()
+    separator: SeparatorNode = SeparatorNode()
 
 
 # Fitted on train (L06 + L07) by `python -m fridge_twin.greybox resistors` on 2026-12-14, rounded. The fit writes
 # outputs/greybox/resistor_curves.csv (with residuals), which the backend prefers when present;
-# tests/test_greybox_resistors.py re-fits and requires a match. Per sensor: slope b, then the dry node's G (W/K),
+# tests/test_greybox_resistors.py re-fits and requires a match. Per wall sensor: slope b, then the dry node's G (W/K),
 # separator-gas weight, exhaust weight and lag (s). Separator Top and Baffle Top use the median wet slope; Separator
 # Bottom has its own (a, b). The baffle node's G is ~4000x the paper's 0.1 W at 30 K prior: Baffle Top reads
 # 1006-1044 Ohm, which this curve puts at ~150-250 K.
+# The shared separator node: cooled by the separator gas alone, the dry rms is 49.8 Ohm on Separator Top and 1.03
+# on Bottom; with the nose exhaust 33.9 and 0.89 (the two separate nodes of before: 33.3 and 0.90), and the
+# separator gas's weight then fits to ~0.01 of the exhaust's. So the exhaust going past the separator wall does the
+# cooling; the node keeps the separator-gas term at its fitted weight.
 _B = {"ann_plate_top": 0.57703, "heat_ex_bottom": 0.53520, "heat_ex_top": 0.56976}
 _B_POOLED = 0.56976
 DEFAULT_MODEL = ResistorModel(
@@ -110,11 +132,12 @@ DEFAULT_MODEL = ResistorModel(
         "heat_ex_bottom": SensorCurve(anchored_a(_B["heat_ex_bottom"]), _B["heat_ex_bottom"], 0.009234, 0.0, 1.0,
                                       7200.0),
         "heat_ex_top": SensorCurve(anchored_a(_B["heat_ex_top"]), _B["heat_ex_top"], 0.009512, 0.0, 1.0, 1800.0),
-        "separator_bottom": SensorCurve(4.12626, 0.182953, 0.09020, 0.7165, 1.0, 10800.0),
-        "separator_top": SensorCurve(anchored_a(_B_POOLED), _B_POOLED, 0.03726, 0.0, 1.0, 300.0),
+        "separator_bottom": SensorCurve(4.12626, 0.182953),                 # its dry node is `separator` below
+        "separator_top": SensorCurve(anchored_a(_B_POOLED), _B_POOLED),     # likewise
         "baffle_top": SensorCurve(anchored_a(_B_POOLED), _B_POOLED),          # its dry node is `baffle` below
     },
-    baffle=BaffleNode(g_w_per_k=1.438, w_exhaust=0.2872, c_j_per_k=1000.0))
+    baffle=BaffleNode(g_w_per_k=1.438, w_exhaust=0.2872, c_j_per_k=1000.0),
+    separator=SeparatorNode(g_w_per_k=0.03845, w_sep=0.01238, w_exhaust=1.0, tau_s=600.0))
 
 
 # ------------------------------------------------------------------ thermometer state
@@ -124,6 +147,11 @@ DEFAULT_MODEL = ResistorModel(
 class Thermometers:
     t_local: dict                    # sensor name -> K
     t_baf: float                     # baffle node (K), state 5 of the spec
+    t_sep: float = math.nan          # the separator sensors' shared dry node (K); NaN: Separator Top's T_local
+
+    def __post_init__(self):
+        if math.isnan(self.t_sep):
+            self.t_sep = float(self.t_local.get("separator_top", math.nan))
 
 
 def wall_temperature(t_wall: float, t_exhaust: float, exhaust_kg_s: float, c: SensorCurve) -> float:
@@ -143,8 +171,14 @@ def dry_node_temperature(s: Sensor, m: ResistorModel, t_bath: float, exhaust_kg_
         return t_baf
     if s.node == "wall":
         return wall_temperature(t_wall, t_exhaust, exhaust_kg_s, c)
-    return equilibrium_of(c.g_w_per_k, m.baffle.t_top_k,
-                          ((c.w_sep * sep_kg_s, m.baffle.t_sep_k), (c.w_exhaust * exhaust_kg_s, t_exhaust)))[0]
+    return separator_temperature(m, exhaust_kg_s, sep_kg_s, t_exhaust)
+
+
+def separator_temperature(m: ResistorModel, exhaust_kg_s: float, sep_kg_s: float, t_exhaust: float) -> float:
+    """The shared separator node's equilibrium (K): the flange, the separator gas and the nose exhaust."""
+    n = m.separator
+    return equilibrium_of(n.g_w_per_k, m.baffle.t_top_k,
+                          ((n.w_sep * sep_kg_s, m.baffle.t_sep_k), (n.w_exhaust * exhaust_kg_s, t_exhaust)))[0]
 
 
 def _clip_t(t: float) -> float:
@@ -154,7 +188,9 @@ def _clip_t(t: float) -> float:
 def reset_thermometers(obs: dict, t_bath: float, v_col_l: float, exhaust_kg_s: float, sep_kg_s: float,
                        m: ResistorModel, t_wall: float | None = None, t_exhaust: float | None = None) -> Thermometers:
     """From the first minute (spec *Reset*): submerged sensors at the bath temperature; dry ones inverted from their
-    reading; T_baf inverted from Baffle Top. A missing or unusable reading starts at its dry node's equilibrium."""
+    reading; T_baf inverted from Baffle Top; the separator node from Separator Top (its curve is the reference
+    Separator Bottom's scale was fitted against), else Separator Bottom. A missing or unusable reading starts at its
+    dry node's equilibrium."""
     def inverted(s: Sensor) -> float:
         t = m.curves[s.name].t_k(obs.get(s.channel, math.nan))
         return _clip_t(t) if not math.isnan(t) else math.nan
@@ -163,18 +199,25 @@ def reset_thermometers(obs: dict, t_bath: float, v_col_l: float, exhaust_kg_s: f
     t_baf = t_bath if v_col_l >= bt.mark_l else inverted(bt)
     if math.isnan(t_baf):
         t_baf = baffle.equilibrium(sep_kg_s, exhaust_kg_s, t_bath, m.baffle)
+    t_sep = t_bath if v_col_l >= SENSOR["separator_top"].mark_l else inverted(SENSOR["separator_top"])
+    if math.isnan(t_sep):
+        t_sep = inverted(SENSOR["separator_bottom"])
+    if math.isnan(t_sep):
+        t_sep = separator_temperature(m, exhaust_kg_s, sep_kg_s, t_bath if t_exhaust is None else t_exhaust)
     t_local = {}
     for s in SENSORS:
         if v_col_l >= s.mark_l:
             t = t_bath
         elif s.node == "baffle":
             t = t_baf
+        elif s.node == "separator":
+            t = t_sep
         else:
             t = inverted(s)
             if math.isnan(t):
                 t = dry_node_temperature(s, m, t_bath, exhaust_kg_s, sep_kg_s, t_baf, t_wall, t_exhaust)
         t_local[s.name] = t
-    return Thermometers(t_local=t_local, t_baf=t_baf)
+    return Thermometers(t_local=t_local, t_baf=t_baf, t_sep=t_sep)
 
 
 def advance(th: Thermometers, v_sub_l: list, t_bath: float, exhaust_kg_s: float, sep_kg_s: float, dt: float,
@@ -183,27 +226,34 @@ def advance(th: Thermometers, v_sub_l: list, t_bath: float, exhaust_kg_s: float,
     """Advance the thermometers over one minute of sub-steps (column volume per sub-step, flows, bath and wall
     temperatures for the minute); return the new state and the minute-mean reading of every sensor channel (Ohm)."""
     m, curves = model, model.curves
-    t_local, t_baf = dict(th.t_local), th.t_baf
+    t_local, t_baf, t_sep = dict(th.t_local), th.t_baf, th.t_sep
     t_exh = t_bath if t_exhaust is None else t_exhaust
     dry = {s.name: dry_node_temperature(s, m, t_bath, exhaust_kg_s, sep_kg_s, t_baf, t_wall, t_exh)
-           for s in SENSORS if s.node != "baffle"}
+           for s in SENSORS if s.node == "wall"}
     decay = {n: (math.exp(-dt / curves[n].tau_s) if curves[n].tau_s > 0 else 0.0) for n in dry}
-    baf_mark = SENSOR["baffle_top"].mark_l
+    sep_eq = separator_temperature(m, exhaust_kg_s, sep_kg_s, t_exh)
+    sep_decay = math.exp(-dt / m.separator.tau_s) if m.separator.tau_s > 0 else 0.0
+    baf_mark, sep_mark = SENSOR["baffle_top"].mark_l, SENSOR["separator_top"].mark_l
     sums = dict.fromkeys(t_local, 0.0)
     for v in v_sub_l:
         t_baf = t_bath if v >= baf_mark else baffle.step(t_baf, sep_kg_s, exhaust_kg_s, t_exh, dt, m.baffle)
+        # the separator node sits in the bath once both its sensors are covered
+        t_sep = t_bath if v >= sep_mark else sep_eq + (t_sep - sep_eq) * sep_decay
         for s in SENSORS:
             n = s.name
             if v >= s.mark_l:
                 t = t_bath
             elif s.node == "baffle":
                 t = t_baf
+            elif s.node == "separator":
+                t = t_sep
             else:
                 t = dry[n] + (t_local[n] - dry[n]) * decay[n]
             t_local[n] = t
             sums[n] += curves[n].r_ohm(t)
     k = len(v_sub_l)
-    return Thermometers(t_local=t_local, t_baf=t_baf), {SENSOR[n].channel: x / k for n, x in sums.items()}
+    return (Thermometers(t_local=t_local, t_baf=t_baf, t_sep=t_sep),
+            {SENSOR[n].channel: x / k for n, x in sums.items()})
 
 
 # ------------------------------------------------------------------ file
@@ -214,7 +264,8 @@ _COLS = ("a", "b", "g_w_per_k", "w_sep", "w_exhaust", "tau_s")
 
 
 def model_rows(m: ResistorModel) -> list[dict]:
-    """One row per sensor; the baffle node's G, exhaust weight and heat capacity sit on the Baffle Top row."""
+    """One row per sensor; the baffle node's G, exhaust weight and heat capacity sit on the Baffle Top row, the
+    separator node's on both separator rows."""
     rows = []
     for s in SENSORS:
         c = m.curves[s.name]
@@ -223,6 +274,9 @@ def model_rows(m: ResistorModel) -> list[dict]:
         if s.node == "baffle":
             r.update(g_w_per_k=m.baffle.g_w_per_k, w_sep=1.0, w_exhaust=m.baffle.w_exhaust,
                      c_j_per_k=m.baffle.c_j_per_k, tau_s=0.0)
+        elif s.node == "separator":                                   # the shared node, the same on both rows
+            n = m.separator
+            r.update(g_w_per_k=n.g_w_per_k, w_sep=n.w_sep, w_exhaust=n.w_exhaust, tau_s=n.tau_s)
         rows.append(r)
     return rows
 
@@ -251,9 +305,11 @@ def load_model(path: Path | None = None) -> ResistorModel:
     curves = {}
     for s in SENSORS:
         r = t.loc[s.name]
-        keys = ("a", "b") if s.node == "baffle" else _COLS          # Baffle Top's node columns are the baffle's
+        keys = _COLS if s.node == "wall" else ("a", "b")          # the other node columns are the shared nodes'
         curves[s.name] = SensorCurve(**{k: float(r[k]) for k in keys})
     bt = t.loc["baffle_top"]
     node = replace(DEFAULT_MODEL.baffle, g_w_per_k=float(bt.g_w_per_k), w_exhaust=float(bt.w_exhaust),
                    c_j_per_k=float(bt.c_j_per_k))
-    return ResistorModel(curves=curves, baffle=node)
+    st = t.loc["separator_top"]                                    # (a file from before the shared node: Top's)
+    sep = SeparatorNode(**{k: float(st[k]) for k in ("g_w_per_k", "w_sep", "w_exhaust", "tau_s")})
+    return ResistorModel(curves=curves, baffle=node, separator=sep)
