@@ -16,11 +16,15 @@ per-sensor residuals). Only `train.parquet` rows with `lbl__split == "train"` ar
    - Separator Bottom (faulty, 64-70 Ohm): its own free (a, b), fitted against Separator Top's temperature (both sit
      on the separator's outside wall; their readings move together, ADR-0003 amendment).
    For comparison the CSV also gives the residuals of a free (a, b) fit and of an anchored quadratic in ln T.
-2. Dry nodes: on minutes where a sensor reads 30 Ohm (ADR-0006's margin) or more under its wet curve, the node's
-   equilibrium with the recorded flows (Main Return = nose exhaust, Separator Return = separator gas) is fitted to the
-   reading (G, and the separator-gas weight for the separator sensors); then the lag `tau_s` is picked on a grid by
-   replaying each episode minute by minute (submerged minutes reset the sensor to the bath).
-3. Baffle node: the same on Baffle Top, fitting G and the exhaust weight (the separator gas has weight 1), then the
+2. Dry nodes of the wall sensors: on minutes where a sensor reads 30 Ohm (ADR-0006's margin) or more under its wet
+   curve, the node's equilibrium with the recorded flows (Main Return = nose exhaust) is fitted to the reading (G);
+   then the lag `tau_s` is picked on a grid by replaying each episode minute by minute (submerged minutes reset the
+   sensor to the bath).
+3. The shared separator node (Separator Top and Bottom are one thermal place, Jay 2026-12-14): its equilibrium fitted
+   to both readings at once, in T^(-1/4) (ln R / b), so the two scales weigh alike; then one lag for both. First
+   cooled by the separator gas alone (G); the nose exhaust is added (G and the separator-gas weight, the exhaust at
+   weight 1: only the ratios are identifiable) only if it cuts the residual by more than `SEP_EXHAUST_GAIN`.
+4. Baffle node: the same on Baffle Top, fitting G and the exhaust weight (the separator gas has weight 1), then the
    heat capacity on a grid.
 """
 
@@ -36,12 +40,13 @@ from scipy.optimize import least_squares
 from ..labels.wet import MARGIN_OHM, hx_bot_threshold
 from .baffle import CP_HE_J_PER_KG_K, BaffleNode
 from .resistors import (SENSOR, SENSORS, T_ANCHOR_K, T_LOCAL_RANGE_K, X_ANCHOR, ResistorModel, SensorCurve,
-                        anchored_a)
+                        SeparatorNode, anchored_a)
 
 WET_MODES = ("hold", "production", "boiloff")
 HEATEX_TOP_WET_OHM = 1400.0
 HEATEX_TOP_MAX_T_K = 2.2
 SLM_KG_S = 0.1785e-3 / 60.0                # kg/s per slm (helium.RHO_STP_G_L)
+SEP_EXHAUST_GAIN = 0.10                    # the exhaust joins the separator node if it cuts the rms by > 10 %
 TAU_GRID_S = (0.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 5400.0, 7200.0, 10800.0, 14400.0, 21600.0)
 C_GRID_J_PER_K = (3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 1e4, 3e4, 1e5)
 
@@ -203,6 +208,52 @@ def fit_dry_node(d: _Data, name: str, curve: SensorCurve, t_sep_k: float, t_top_
     return fitted, {"dry_minutes": int(dry.sum()), **st, "dry_eq_rms_ohm": eq["dry_eq_rms_ohm"]}
 
 
+def fit_separator_node(d: _Data, top: SensorCurve, bottom: SensorCurve, t_sep_k: float, t_top_k: float
+                       ) -> tuple[SeparatorNode, dict, dict]:
+    """The shared separator node, fitted to both separator readings; (node, Top stats, Bottom stats)."""
+    sensors = [(SENSOR["separator_top"], top), (SENSOR["separator_bottom"], bottom)]
+    r = [d.f[s.channel].to_numpy(float) for s, _ in sensors]
+    ok = [np.isfinite(x) & (x > 0) for x in r]
+    ln_r = [np.log(np.where(o, x, 1.0)) for x, o in zip(r, ok)]
+
+    def resid(t: np.ndarray) -> np.ndarray:       # in T^-1/4: (ln R_model - ln R) / b, the same unit for both
+        u = np.clip(t, *T_LOCAL_RANGE_K) ** -0.25
+        return np.concatenate([((c.a + c.b * u - y) / c.b)[o] for (_, c), y, o in zip(sensors, ln_r, ok)])
+
+    def t_eq(g: float, w_sep: float, w_exh: float) -> np.ndarray:
+        return _equilibrium(g, [(w_sep * d.sep, t_sep_k), (w_exh * d.exh, d.t_gas)], t_top_k)[0]
+
+    lo, hi = math.log(1e-5), math.log(10.0)
+    gas = least_squares(lambda p: resid(t_eq(math.exp(p[0]), 1.0, 0.0)), [math.log(0.01)], bounds=([lo], [hi]),
+                        loss="soft_l1", f_scale=0.005)
+    both = least_squares(lambda p: resid(t_eq(math.exp(p[0]), p[1], 1.0)), [math.log(0.01), 0.5],
+                         bounds=([lo, 0.0], [hi, 1.0]), loss="soft_l1", f_scale=0.005)
+    rms = {k: float(np.sqrt(np.mean(v.fun ** 2))) for k, v in (("gas", gas), ("both", both))}
+    if rms["both"] < (1.0 - SEP_EXHAUST_GAIN) * rms["gas"]:
+        g, w_sep, w_exh = math.exp(both.x[0]), float(both.x[1]), 1.0
+    else:
+        g, w_sep, w_exh = math.exp(gas.x[0]), 1.0, 0.0
+    teq = t_eq(g, w_sep, w_exh)
+    wet = np.zeros(len(teq), bool)                # never covered in L06 + L07 (Separator Top peaks at 1290 Ohm)
+    t_first = _t_inv(top, r[0])
+    t_first = np.where(np.isfinite(t_first), t_first, _t_inv(bottom, r[1]))
+    best = None
+    for tau in TAU_GRID_S:
+        decay = np.full(len(teq), math.exp(-60.0 / tau) if tau > 0 else 0.0)
+        sim = simulate_lag(t_first, teq, wet, d.t, decay, d.start)
+        score = float(np.sqrt(np.mean(resid(sim) ** 2)))
+        if best is None or score < best[0]:
+            best = (score, tau, sim)
+    _, tau, sim = best
+    stats = []
+    for (s, c), x, o in zip(sensors, r, ok):
+        eq = _stats(_r(c, teq)[o] - x[o], "dry_eq")
+        stats.append({"dry_minutes": int(o.sum()), **_stats(_r(c, sim)[o] - x[o], "dry"),
+                      "dry_eq_rms_ohm": eq["dry_eq_rms_ohm"],
+                      "sep_node_gas_only_rms_x": rms["gas"], "sep_node_with_exhaust_rms_x": rms["both"]})
+    return SeparatorNode(g_w_per_k=g, w_sep=w_sep, w_exhaust=w_exh, tau_s=float(tau)), stats[0], stats[1]
+
+
 def fit_baffle(d: _Data, curve: SensorCurve, prior: BaffleNode) -> tuple[BaffleNode, dict]:
     r = d.f[SENSOR["baffle_top"].channel].to_numpy(float)
     dry = np.isfinite(r) & (r > 0)
@@ -234,10 +285,14 @@ def on_recording(f: pd.DataFrame, m: ResistorModel) -> pd.DataFrame:
             b = m.baffle
             t_eq, k = _equilibrium(b.g_w_per_k, [(d.sep, b.t_sep_k), (b.w_exhaust * d.exh, d.t_gas)], b.t_top_k)
             decay, wet = np.exp(-k * 60.0 / b.c_j_per_k), np.zeros(len(r), bool)
+        elif s.node == "separator":               # the shared node, each sensor started from its own reading
+            n = m.separator
+            t_eq = _equilibrium(n.g_w_per_k, [(n.w_sep * d.sep, m.baffle.t_sep_k), (n.w_exhaust * d.exh, d.t_gas)],
+                                m.baffle.t_top_k)[0]
+            decay = np.full(len(r), math.exp(-60.0 / n.tau_s) if n.tau_s > 0 else 0.0)
+            wet = np.zeros(len(r), bool)
         else:
-            streams = [(c.w_exhaust * d.exh, d.t_gas)] + ([(c.w_sep * d.sep, m.baffle.t_sep_k)]
-                                                         if s.node == "separator" else [])
-            t_eq = _equilibrium(c.g_w_per_k, streams, m.baffle.t_top_k)[0]
+            t_eq = _equilibrium(c.g_w_per_k, [(c.w_exhaust * d.exh, d.t_gas)], m.baffle.t_top_k)[0]
             decay = np.full(len(r), math.exp(-60.0 / c.tau_s) if c.tau_s > 0 else 0.0)
             ok_t = np.isfinite(d.t)
             wet = ok_t & (r >= _r(c, np.where(ok_t, d.t, 1.0)) - MARGIN_OHM) & (s.node == "wall")
@@ -255,14 +310,17 @@ def fit(f: pd.DataFrame, prior: BaffleNode | None = None) -> tuple[ResistorModel
     curves, stats = fit_curves(f)
     d = _Data(f)
     for s in SENSORS:
-        if s.node == "baffle":
-            continue
-        curves[s.name], st = fit_dry_node(d, s.name, curves[s.name], prior.t_sep_k, prior.t_top_k)
-        stats[s.name].update(st)
+        if s.node == "wall":
+            curves[s.name], st = fit_dry_node(d, s.name, curves[s.name], prior.t_sep_k, prior.t_top_k)
+            stats[s.name].update(st)
+    sep, st_top, st_bottom = fit_separator_node(d, curves["separator_top"], curves["separator_bottom"],
+                                                prior.t_sep_k, prior.t_top_k)
+    stats["separator_top"].update(st_top)
+    stats["separator_bottom"].update(st_bottom)
     node, st = fit_baffle(d, curves["baffle_top"], prior)
     stats["baffle_top"].update(st)
     for s in SENSORS:
         c = curves[s.name]
         stats[s.name].update(r_1p3k_ohm=c.r_ohm(1.3), r_2k_ohm=c.r_ohm(2.0), r_4k_ohm=c.r_ohm(4.0))
     rows = [{"sensor": s.name, **stats[s.name]} for s in SENSORS]
-    return ResistorModel(curves={s.name: curves[s.name] for s in SENSORS}, baffle=node), rows
+    return ResistorModel(curves={s.name: curves[s.name] for s in SENSORS}, baffle=node, separator=sep), rows

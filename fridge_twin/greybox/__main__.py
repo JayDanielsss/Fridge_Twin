@@ -116,10 +116,13 @@ def cmd_resistors(args) -> int:
     save_model(model, path, stats)
     for row in stats:
         c = model.curves[row["sensor"]]
+        tau = model.separator.tau_s if row["sensor"].startswith("separator") else c.tau_s
         print(f"{row['sensor']:17s} b {c.b:.4f}  wet n {row['wet_minutes']:5d} rms {row.get('wet_rms_ohm', np.nan):5.1f}"
-              f"  dry rms {row.get('dry_rms_ohm', np.nan):5.1f} Ohm  tau {c.tau_s:6.0f} s")
-    b = model.baffle
+              f"  dry rms {row.get('dry_rms_ohm', np.nan):5.1f} Ohm  tau {tau:6.0f} s")
+    b, s = model.baffle, model.separator
     print(f"baffle node: G {b.g_w_per_k:.3g} W/K, exhaust weight {b.w_exhaust:.2f}, C {b.c_j_per_k:.3g} J/K")
+    print(f"separator node (Top and Bottom): G {s.g_w_per_k:.3g} W/K, separator-gas weight {s.w_sep:.3f}, "
+          f"exhaust weight {s.w_exhaust:.2f}, lag {s.tau_s:.0f} s")
     print(f"wrote {path}")
     return 0
 

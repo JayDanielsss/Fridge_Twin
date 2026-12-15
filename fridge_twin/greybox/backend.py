@@ -17,7 +17,7 @@ from ..env.core import fridge_pressure_torr as recorded_fridge_pressure
 from ..env.episodes import OBS_CHANNELS, Episode
 from ..labels.wet import HX_BOT_THRESHOLD
 from . import column, helium, wall
-from .manifold import ReturnSide
+from .manifold import ReturnSide, magnet_side_flow_slm
 from .params import GreyBoxParams, load_params
 from .physics import Drive, State, advance_minute, column_volume_l, nose_pct
 from .resistors import SENSORS, ResistorModel, advance as advance_thermometers, load_model, reset_thermometers
@@ -124,7 +124,7 @@ class GreyBoxBackend:
                                                t_exhaust=t if m_col > p.wet_threshold_kg else t_wall)   # #39
         mag = episode.context_at(0)["magnet_return_torr"]
         self.last_magnet_torr = MAGNET_RETURN_FALLBACK_TORR if math.isnan(mag) else mag
-        self.returns.reset(obs)
+        self.returns.reset(obs, magnet_side_flow_slm(episode.frame, p))     # flow above the bypass meter's scale
         return obs
 
     def step(self, inp: StepInput) -> StepOutput:
@@ -154,7 +154,7 @@ class GreyBoxBackend:
             "obs__separator_return_slm": r.separator_return_slm,
             "obs__main_return_slm": r.main_return_slm,
         })
-        obs.update(self.returns.step(r.main_return_slm, r.separator_return_slm, recorded, mag))
+        obs.update(self.returns.step(r.main_return_slm, r.separator_return_slm, recorded, mag, inp.step))
         s = r.state
         t_exh = s.t_bath if s.m_col > p.wet_threshold_kg else s.t_wall    # exhaust leaves the bath, or the wall
         self.thermometers, ohm = advance_thermometers(self.thermometers, r.v_sub_l, s.t_bath, r.main_pumped_kg / 60.0,

@@ -5,8 +5,9 @@
 
 Replays the fill's episode through the twin with the operator's actions (as `replay` does) and writes
 <out>/replay/<fill>_manifold.png: Return Manifold psi and Main Return #1 psi (recording vs twin, with the PSV400HE
-relief), the flows into the manifold (MagRet bypass and Separator Return as the twin sees them, Main Return recorded
-vs twin), and the valves with the MagRet bypass opening. Training episodes (L06 + L07) only.
+relief), the flows into the manifold (MagRet bypass as recorded and as the manifold takes it, with the flow above
+the meter's full scale estimated; Separator Return as the twin sees it; Main Return recorded vs twin), and the
+valves with the MagRet bypass opening. Training episodes (L06 + L07) only.
 """
 
 from __future__ import annotations
@@ -78,6 +79,9 @@ def plot_fill(trace: pd.DataFrame, frame: pd.DataFrame, fill_id: str, margin_min
 
     a = ax[2]
     a.plot(x, w["twin__obs__magret_bypass_return_slm"], color=C3, lw=2, label="MagRet bypass (replayed; pins at 443.74)")
+    if "x__magret_bypass_in_slm" in w:
+        a.plot(x, w["x__magret_bypass_in_slm"], color=C3, lw=1.5, ls="--",
+               label="MagRet bypass into the manifold (estimated where pinned)")
     a.plot(x, w["twin__obs__separator_return_slm"], color=C4, lw=2, label="Separator Return (twin)")
     a.plot(x, w["rec__obs__main_return_slm"], color=REC, lw=1.5, label="Main Return recorded")
     a.plot(x, w["twin__obs__main_return_slm"], color=TWIN, lw=1.5, label="Main Return twin")
