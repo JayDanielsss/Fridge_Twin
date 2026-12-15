@@ -31,6 +31,7 @@ def test_cli_train_eval_end_to_end_on_a_tiny_dataset(tmp_path):
     for s in ("Data limits", "Trustworthy horizon", "one-step", "Per-type", "lhe_drawn", "Defaults"):
         assert s in rep
     assert any((out / "plots").glob("*.png"))
+    assert "Which folds hold what" in rep and "no cold fill" in rep
     assert main(["replay", "--family", "gru", "--episode", "E901", *common]) == 0
     assert (out / "rollouts" / "gru" / "E901.parquet").exists()
 

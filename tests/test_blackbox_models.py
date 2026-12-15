@@ -98,3 +98,34 @@ def test_minute_zero_inputs_set_the_initial_state(family):
     a, _ = rollout(m, z0, x0, x)
     b, _ = rollout(m, z0, x0 + 1.0, x)
     assert not torch.allclose(a[:, 0], b[:, 0])
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_lhe_is_exactly_zero_when_the_head_says_none(family):
+    m = _small(family).eval()
+    with torch.no_grad():
+        m.lhe_head.bias.fill_(-5.0)
+        m.lhe_head.weight.zero_()
+    z0, x0, x = _inputs()
+    _, lhe = rollout(m, z0, x0, x)
+    assert (lhe == 0).all()
+
+
+def test_rollout_bookkeeping_shifts_the_magnet_input_by_the_cumulative_extra_draw():
+    from fridge_twin.blackbox.data import EXO_FEATURES
+    mag = EXO_FEATURES.index("magnet_lhe_l_bookkept")
+    seen = []
+
+    class Probe(torch.nn.Module):
+        def init_state(self, z0, x0):
+            return None
+
+        def step(self, state, z_prev, x):
+            seen.append(float(x[0, mag]))
+            return None, torch.zeros_like(z_prev), torch.full((x.shape[0],), 2.0)
+
+    z0, x0, x = torch.zeros(1, 14), torch.zeros(1, 18), torch.zeros(1, 4, 18)
+    op = torch.tensor([[0.0, 1.0, 0.0, 0.0]])
+    rollout(Probe(), z0, x0, x, bookkeep=(mag, 0.5), op_draw=op)
+    # cumulative (twin - operator) before each minute: 0, 2, 3, 5 litres; z shift = -litres / std(0.5)
+    assert seen == pytest.approx([0.0, -4.0, -6.0, -10.0])

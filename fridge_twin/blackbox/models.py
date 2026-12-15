@@ -3,7 +3,7 @@ the loss.
 
 A step takes the previous minute's predicted channels `z_prev` (standardised, 14) and the inputs of the minute
 being produced `x` (standardised, 18: valves, separator, context, replayed channels) and returns the change of the
-predicted channels and the LHe drawn in that minute (litres, >= 0).
+predicted channels and the LHe drawn in that minute (litres, >= 0, exactly 0 when the head says none).
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ class TwinModel(nn.Module):
             self.dz_head.bias.zero_()
 
     def _out(self, h: torch.Tensor):
-        return self.dz_head(h), F.softplus(self.lhe_head(h)).squeeze(-1)
+        return self.dz_head(h), F.relu(self.lhe_head(h)).squeeze(-1)   # a true zero on idle minutes (#7 review)
 
 
 class GRUTwin(TwinModel):
@@ -93,17 +93,30 @@ def build_model(cfg: TwinConfig) -> TwinModel:
 
 
 def rollout(model: TwinModel, z0: torch.Tensor, x0: torch.Tensor, x: torch.Tensor, z_teacher: torch.Tensor | None = None,
-            lo_z: torch.Tensor | None = None, hi_z: torch.Tensor | None = None):
+            lo_z: torch.Tensor | None = None, hi_z: torch.Tensor | None = None,
+            bookkeep: tuple[int, float] | None = None, op_draw: torch.Tensor | None = None):
     """Produce minutes 1..H from minute 0 (`z0` [B,14], its inputs `x0` [B,18]) and the inputs `x` [B,H,18] of
     minutes 1..H. Teacher forcing (`z_teacher` [B,H,14], the recorded minutes 1..H) feeds the recorded previous
-    minute (NaN → the model's own); otherwise the model's own. Returns z [B,H,14] and lhe [B,H]."""
+    minute (NaN → the model's own); otherwise the model's own. Returns z [B,H,14] and lhe [B,H].
+
+    `bookkeep` = (index of the magnet-level input, its scaler std) with `op_draw` [B,H] (the operator's draw per
+    minute) applies the environment's magnet bookkeeping inside the rollout: the magnet input of each minute is
+    lowered by the twin's cumulative draw minus the operator's over the minutes before it (FillEnv.step)."""
     state = model.init_state(z0, x0)
     z_prev, zs, lhes = z0, [], []
+    cum = torch.zeros(x.shape[0], device=x.device)
     for h in range(x.shape[1]):
+        xh = x[:, h]
+        if bookkeep is not None:
+            idx, std = bookkeep
+            xh = xh.clone()
+            xh[:, idx] = xh[:, idx] - cum / std
         if z_teacher is not None and h > 0:
             t = z_teacher[:, h - 1]
             z_prev = torch.where(torch.isnan(t), z_prev, t)
-        state, dz, lhe = model.step(state, z_prev, x[:, h])
+        state, dz, lhe = model.step(state, z_prev, xh)
+        if bookkeep is not None:
+            cum = cum + lhe - op_draw[:, h]
         z = z_prev + dz
         if lo_z is not None:
             z = torch.maximum(z, lo_z)

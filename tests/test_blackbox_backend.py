@@ -108,3 +108,13 @@ def test_one_step_is_fast_enough_for_rl(family):
         b.step(inp)
         times.append(time.perf_counter() - t0)
     assert np.median(times[5:]) < 5e-3
+
+
+def test_a_runaway_model_is_clipped_to_the_gauges_and_ten_sigma():
+    b = BlackBoxBackend()
+    with torch.no_grad():
+        b.model.dz_head.bias.fill_(5.0)            # every channel climbs 5 sigma a minute
+    ep = bb_episode(n=60)
+    for o in _run(b, ep, 40):
+        assert o["obs__fridge_1000_torr"] <= 1000.0 and o["obs__nose_lhe_pct"] <= 100.0
+    assert float(b.z.abs().max()) <= 10.0 + 1e-6

@@ -26,12 +26,15 @@ EXO_FEATURES = (*(f"{v}_mean" for v in VALVES), *(f"{v}_end" for v in VALVES), "
 # ADR-0003's multi-decade channels that are kept (Roots dropped).
 LOG10 = ("obs__fridge_1000_torr", "obs__fridge_100_torr", "obs__ivc_torr")
 # Sensor limits the dataset marks as saturated; outputs are clipped to them.
+# Fridge/1000 at its gauge's 1000 Torr full scale (an open-loop log channel otherwise runs away; #7 review).
 CLIP = {"obs__nose_lhe_pct": (0.0, 100.0), "obs__fridge_100_torr": (-math.inf, 125.234),
+        "obs__fridge_1000_torr": (-math.inf, 1000.0),
         "obs__separator_return_torr": (-math.inf, 824.9)}
 SAT_COLUMNS = {"obs__nose_lhe_pct": ("lbl__sat_nose_lhe_pct_low", "lbl__sat_nose_lhe_pct_high"),
                "obs__fridge_100_torr": (None, "lbl__sat_fridge_100_torr_high"),
                "obs__separator_return_torr": (None, "lbl__sat_separator_return_torr_high")}
 MINUTE_TYPES = ("top_up", "cold_fill", "boiloff", "hold")
+Z_LIMIT = 10.0     # every standardised output and input is kept within ±10 training standard deviations
 
 
 def load_train(dataset_dir: Path) -> dict[str, Episode]:

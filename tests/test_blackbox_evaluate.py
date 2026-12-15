@@ -79,3 +79,13 @@ def test_fill_rows_at_a_horizon_come_from_rollouts_started_before_that_fill():
     m = metrics_table({}, horizon_errors(traces), "replay")
     top = m[m["minute_type"] == "top_up"]
     assert set(top["horizon"]) == {"5", "30", "60", "180"} and (top["n"] == 1).all()
+
+
+def test_trustworthy_horizon_needs_the_twin_worse_for_15_minutes_on_grid_starts():
+    h = np.arange(1, 181)
+    twin = np.where((h <= 2) | (h >= 50), 2.0, 0.5)          # worse at h = 1-2 (noise), then from 50 on
+    rows = pd.DataFrame({"episode": "E1", "kind": "grid", "start": 0, "channel": "c", "h": h,
+                         "twin_err": twin, "persistence_err": 1.0, "minute_type": "hold"})
+    bf = rows.assign(kind="before_fill:top_up", twin_err=9.0)  # before-fill rollouts are not pooled
+    assert trustworthy_horizon(pd.concat([rows, bf]), "c") == 49
+    assert trustworthy_horizon(rows.assign(twin_err=0.5), "c") is None

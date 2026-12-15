@@ -19,7 +19,7 @@ import torch
 
 from .backend import clip_bounds_z, save_checkpoint
 from .config import TwinConfig, save_config
-from .data import (EXO_FEATURES, PREDICTED, EpisodeArrays, Scaler, assign_folds, episode_arrays, fill_exo_nans,
+from .data import (EXO_FEATURES, PREDICTED, Z_LIMIT, EpisodeArrays, Scaler, assign_folds, episode_arrays, fill_exo_nans,
                    load_train, simulate_valves)
 from .models import build_model, loss, rollout
 
@@ -57,7 +57,7 @@ def prepare(a: EpisodeArrays, scaler: Scaler, medians: np.ndarray) -> Prepared:
     z = np.column_stack([scaler.to_z(c, a.obs[:, j]) for j, c in enumerate(PREDICTED)])
     xf = fill_exo_nans(a.exo, medians)
     x = np.column_stack([scaler.to_z(f, xf[:, j]) for j, f in enumerate(EXO_FEATURES)])
-    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)      # as the backend: a non-positive log reading → mean
+    x = np.clip(np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0), -Z_LIMIT, Z_LIMIT)   # as the backend
     return Prepared(z, x, a.sat_low, a.sat_high, a.draw, a.draw_mask)
 
 
@@ -103,12 +103,18 @@ def batch_tensors(prep: dict[str, Prepared], windows: list[tuple[str, int]], len
             "draw": f32(stack("draw", 1, length + 1)), "draw_mask": stack("draw_mask", 1, length + 1).bool()}
 
 
-def _batch_loss(model, b, teacher: bool, lo, hi, w_lhe: float):
-    z, lhe = rollout(model, b["z0"], b["x0"], b["x"], z_teacher=b["z"] if teacher else None, lo_z=lo, hi_z=hi)
+MAGNET = EXO_FEATURES.index("magnet_lhe_l_bookkept")
+
+
+def _batch_loss(model, b, teacher: bool, lo, hi, w_lhe: float, mag_std: float | None = None):
+    """Open loop (not teacher) applies the environment's magnet bookkeeping when `mag_std` is given."""
+    book = (MAGNET, mag_std) if (mag_std is not None and not teacher) else None
+    z, lhe = rollout(model, b["z0"], b["x0"], b["x"], z_teacher=b["z"] if teacher else None, lo_z=lo, hi_z=hi,
+                     bookkeep=book, op_draw=b["draw"])
     return loss(z, b["z"], b["sat_low"], b["sat_high"], lhe, b["draw"], b["draw_mask"], w_lhe)
 
 
-def _val_loss(model, prep, windows, cfg, lo, hi) -> float:
+def _val_loss(model, prep, windows, cfg, lo, hi, mag_std) -> float:
     if not windows:
         return float("nan")
     model.eval()
@@ -117,7 +123,7 @@ def _val_loss(model, prep, windows, cfg, lo, hi) -> float:
         for i in range(0, len(windows), 64):
             w = windows[i:i + 64]
             total += float(_batch_loss(model, batch_tensors(prep, w, cfg.rollout_min, cfg.device), False, lo, hi,
-                                       cfg.w_lhe)) * len(w)
+                                       cfg.w_lhe, mag_std)) * len(w)
             n += len(w)
     return total / n
 
@@ -137,6 +143,7 @@ def train_fold(train_rec: dict[str, EpisodeArrays], train_sim: dict[str, Episode
     prep_val = {e: prepare(a, scaler, medians) for e, a in val_sim.items()}
     val_w = grid_windows(list(val_sim.values()), cfg.rollout_min) if epochs is None else []
     lo, hi = (t.to(cfg.device) for t in clip_bounds_z(scaler))
+    mag_std = scaler.std["magnet_lhe_l_bookkept"]
     model = build_model(cfg).to(cfg.device)
     log, best_epochs = [], []
     for stage, prep, arrays, lr, max_ep in ((1, prep_rec, train_rec, cfg.lr_stage1, cfg.max_epochs_stage1),
@@ -151,13 +158,13 @@ def train_fold(train_rec: dict[str, EpisodeArrays], train_sim: dict[str, Episode
             losses = []
             for i in range(0, len(wins), cfg.batch):
                 b = batch_tensors(prep, wins[i:i + cfg.batch], cfg.rollout_min, cfg.device)
-                ls = _batch_loss(model, b, stage == 1, lo, hi, cfg.w_lhe)
+                ls = _batch_loss(model, b, stage == 1, lo, hi, cfg.w_lhe, mag_std)
                 opt.zero_grad()
                 ls.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 losses.append(float(ls.detach()))
-            v = _val_loss(model, prep_val, val_w, cfg, lo, hi)
+            v = _val_loss(model, prep_val, val_w, cfg, lo, hi, mag_std)
             log.append({"stage": stage, "epoch": ep, "train_loss": float(np.mean(losses)) if losses else np.nan,
                         "val_loss": v})
             if epochs is None and np.isfinite(v):

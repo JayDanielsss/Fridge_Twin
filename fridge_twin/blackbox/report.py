@@ -24,16 +24,19 @@ BUILDER_CALLS = [
     "evaluation use the environment's valve motion from the recorded commands (`ReplayPolicy` through `FillEnv`).",
     "Separator input: the recorded set point, forward-filled and snapped to the allowed set points, as `ReplayPolicy`.",
     "Inputs with NaN: the last valid value, else the training median; a non-positive log reading is the mean.",
-    "Magnet level: training reads the recorded level; in the environment the twin sees the bookkept level "
-    "(recorded minus its own draw plus the operator's).",
+    "Magnet level: stage 1 reads the recorded level; stage 2 and the environment use the bookkept level "
+    "(recorded minus the twin's cumulative draw plus the operator's).",
     "Fill oversampling: `fill_window_frac` of the training windows are drawn from windows that contain a fill, the "
     "rest uniformly, so at least that share contain a fill (the natural share is given below).",
     "Folds: greedy by episode, boil-off episodes first, then cold fills and length; each outer fold is held out, the "
     "next fold early-stops, the other three train. The final model trains on all episodes for the median best "
     "epochs of the folds.",
     "Gradient-norm clipping 1.0; the change head starts at 0.1 x its initial weights (near persistence).",
-    "Rollouts continue past a fail state (replay accuracy); the trustworthy horizon is the last minute before the "
-    "twin's MAE, pooled over the horizon rollouts, first exceeds persistence's.",
+    "Rollouts continue past a fail state (replay accuracy).",
+    "Bounds: every standardised output and input is kept within ±10 training standard deviations; Fridge/1000 is "
+    "clipped at its gauge's 1000 Torr full scale.",
+    "lhe_drawn: a ReLU head, so idle minutes draw exactly 0; stage 2 applies the environment's magnet bookkeeping "
+    "inside the rollout, so the magnet-level input shifts as it does in `FillEnv`.",
 ]
 
 
@@ -131,6 +134,13 @@ def write_report(out: Path) -> Path:
           f"{int(folds['has_boiloff'].sum())} episodes with boil-off cooling. Cold fills and boil-off are case "
           "studies, not statistics: their per-type rows rest on a handful of events.", "",
           md_table(folds)]
+    per = folds.groupby("fold").agg(episodes=("episode", "size"), top_ups=("top_ups", "sum"),
+                                    cold_fills=("cold_fills", "sum"), boiloff_episodes=("has_boiloff", "sum"))
+    per["note"] = [", ".join(n for n, bad in (("no cold fill", r.cold_fills == 0), ("no boil-off", r.boiloff_episodes == 0),
+                                             ("no top-up", r.top_ups == 0)) if bad) for r in per.itertuples()]
+    L += ["### Which folds hold what", "",
+          "Each fold is held out once; a fold with no cold fill or boil-off adds no such rows to the per-type tables.",
+          "", md_table(per), ""]
 
     # defaults
     L += ["## Defaults and builder calls", ""]
@@ -187,8 +197,8 @@ def write_report(out: Path) -> Path:
 
     # trustworthy horizon
     L += ["## Trustworthy horizon", "",
-          "The last minute before the twin's MAE (pooled over every horizon rollout) first exceeds persistence's. "
-          "0: worse from the first minute; > 180: never worse within 3 h.", ""]
+          "On the rollouts started every 60 min: the last minute before the twin's MAE exceeds persistence's for 15 "
+          "consecutive minutes. 0: worse from the first minute; > 180: never lost within 3 h.", ""]
     if len(hz):
         t = hz.copy()
         t["trustworthy_h"] = t["trustworthy_h"].map(lambda v: "> 180" if pd.isna(v) else str(int(v)))

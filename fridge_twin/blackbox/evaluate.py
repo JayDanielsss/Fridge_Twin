@@ -125,12 +125,19 @@ def mae_curve(horizon: pd.DataFrame, channel: str) -> pd.DataFrame:
                               persistence_mae=("persistence_err", lambda v: np.abs(v).mean()))
 
 
-def trustworthy_horizon(horizon: pd.DataFrame, channel: str) -> int | None:
-    """The last minute h before the twin's MAE first exceeds persistence's (0: worse from the first minute);
-    None if it is never worse within the horizon rollouts."""
-    c = mae_curve(horizon, channel)
-    worse = c.index[c["twin_mae"] > c["persistence_mae"] + 1e-12]
-    return None if len(worse) == 0 else int(worse[0]) - 1
+SUSTAIN_MIN = 15   # the twin must stay worse this many consecutive minutes to lose the horizon
+
+
+def trustworthy_horizon(horizon: pd.DataFrame, channel: str, sustain: int = SUSTAIN_MIN) -> int | None:
+    """On the grid starts only: the last minute h before the twin's MAE exceeds persistence's for `sustain`
+    consecutive minutes (or to the end of the curve). 0: worse from the first minute; None: never lost."""
+    c = mae_curve(horizon[horizon["kind"] == "grid"], channel)
+    worse = (c["twin_mae"] > c["persistence_mae"] + 1e-12).to_numpy()
+    hs = c.index.to_numpy()
+    for i in range(len(worse)):
+        if worse[i:i + sustain].all():
+            return int(hs[i]) - 1
+    return None
 
 
 def lhe_per_fill(whole: dict[str, pd.DataFrame]) -> pd.DataFrame:
