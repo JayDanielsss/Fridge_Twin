@@ -89,3 +89,15 @@ def test_folds_split_the_two_boiloff_episodes_and_spread_cold_fills():
     for k in range(5):
         assert sum(len(eps[e].fill_start) for e, f in folds.items() if f == k) >= 1
     assert assign_folds(eps, 5) == folds
+
+
+def test_valve_track_follows_commands_at_drive_speed():
+    from fridge_twin.blackbox.data import simulate_valves
+    from fridge_twin.env import EnvConfig
+    ep = bb_episode(n=60, fill_at=5, fill_len=20)
+    track = simulate_valves(ep, EnvConfig())
+    assert track.mean.shape == (60, 3) and track.end.shape == (60, 3)
+    assert track.end[0, 0] == 0.0
+    assert track.end[4, 0] == 0.0 and np.isclose(track.end[5, 0], 3.0) and 0.0 < track.mean[5, 0] < 3.0
+    assert np.isclose(track.end[24, 0], 3.0)
+    assert np.allclose(track.end[:, 2], track.end[0, 2], atol=0.01)   # GV bypass held at its recorded position

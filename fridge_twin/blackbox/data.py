@@ -184,6 +184,29 @@ def episode_arrays(ep: Episode, valves: ValveTrack | None) -> EpisodeArrays:
                          [starts[i] for i in order], [types[i] for i in order])
 
 
+def simulate_valves(ep: Episode, cfg) -> ValveTrack:
+    """Valve motion as the environment produces it when replaying the operator (`ReplayPolicy` through `FillEnv`,
+    interlocks and drive speeds included), so training inputs match evaluation. Row 0 is the recorded minute 0.
+    If the environment ends the episode early (a fail state), the rest is the recorded pots."""
+    from ..env.core import FillEnv
+    from ..env.replay import ReplayBackend, ReplayPolicy
+
+    n = len(ep)
+    pots = ep.frame[[VALVE_CHANNELS[v] for v in VALVES]].to_numpy(float)
+    mean, end = pots.copy(), pots.copy()
+    env = FillEnv(ReplayBackend(), config=cfg)
+    env.reset(options={"episode": ep})
+    mean[0] = end[0] = [env.valves[v] for v in VALVES]
+    policy = ReplayPolicy(ep)
+    done = False
+    while not done:
+        _, _, term, trunc, info = env.step(policy(env.t + 1))
+        mean[env.t] = [info["valves_mean"][v] for v in VALVES]
+        end[env.t] = [env.valves[v] for v in VALVES]
+        done = term or trunc
+    return ValveTrack(mean, end)
+
+
 def fill_exo_nans(exo: np.ndarray, medians: np.ndarray) -> np.ndarray:
     """NaNs in the inputs: the last valid value of the column, else the train median."""
     out = pd.DataFrame(exo).ffill().to_numpy(float, copy=True)
