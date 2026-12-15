@@ -210,3 +210,56 @@ def test_a_correction_that_runs_into_another_event_is_listed(raw, tmp_path):
     lab = reviewed(raw, _review(raw, tmp_path, ("F001", dict(verdict="ok", new_end="2024-06-17 05:31"))))
     ov = _overlaps(lab)
     assert list(ov.event) == ["F001 top_up (hold)"] and list(ov.overlaps) == ["N001 blip"]
+
+
+def _nf(nid, start, end, kind="production_feed"):
+    from fridge_twin import sources as S
+    return dict(non_fill_id=nid, load="L07", start=S.central(start), end=S.central(end), kind=kind, mode="production",
+                duration_min=0, max_run_turns=1.0, max_bypass_turns=0.0, nose_start_pct=100.0, nose_end_pct=100.0,
+                reason="", logbook_ids="")
+
+
+def _trim_case(rows, review_rows):
+    from fridge_twin.labels.apply_review import Tables, apply_review
+    empty = pd.DataFrame()
+    t = Tables(pd.DataFrame(columns=["fill_id", "start", "end", "type", "mode", "confidence"]), pd.DataFrame(rows),
+               pd.DataFrame(columns=["boiloff_id", "start", "end"]), pd.DataFrame(columns=["mention_id", "match_kind"]))
+    review = pd.DataFrame(review_rows).reindex(columns=["id", "load", "kind", "start", "end", "verdict", "note",
+                                                        "new_start", "new_end", "new_kind"]).fillna("")
+    return apply_review(t, review)
+
+
+def test_a_corrected_event_trims_the_unreviewed_neighbour_it_runs_into():
+    # Jun 13 2024: N024 (kick) moved to start 17:23, into N023 (feed, 16:58-17:24)
+    out, log = _trim_case([_nf("N023", "2024-06-13 16:58", "2024-06-13 17:24"),
+                           _nf("N024", "2024-06-13 17:25", "2024-06-13 17:26", "production_kick")],
+                          [dict(id="N024", load="L07", kind="production_kick", start="2024-06-13 17:25",
+                                end="2024-06-13 17:26", verdict="ok", new_start="2024-06-13 17:23")])
+    nf = out.non_fills.set_index("non_fill_id")
+    assert str(nf.at["N023", "end"])[:16] == "2024-06-13 17:22:00"[:16] and nf.at["N023", "review"] == "trimmed"
+    assert str(nf.at["N024", "start"])[:16] == "2024-06-13 17:23"
+    t = log[log.action == "trimmed"]
+    assert list(t.id) == ["N023"] and "N024" in t.detail.iat[0]
+
+
+def test_an_unreviewed_event_inside_a_corrected_one_is_dropped_and_after_it_is_pushed_later():
+    out, log = _trim_case([_nf("N001", "2024-06-13 10:00", "2024-06-13 10:05"),
+                           _nf("N002", "2024-06-13 10:07", "2024-06-13 10:08"),
+                           _nf("N003", "2024-06-13 10:09", "2024-06-13 10:20")],
+                          [dict(id="N001", load="L07", kind="production_feed", start="2024-06-13 10:00",
+                                end="2024-06-13 10:05", verdict="ok", new_end="2024-06-13 10:10")])
+    nf = out.non_fills.set_index("non_fill_id")
+    assert "N002" not in nf.index
+    assert str(nf.at["N003", "start"])[:16] == "2024-06-13 10:11"
+    assert sorted(log[log.action == "trimmed"].id) == ["N002", "N003"]
+
+
+def test_two_reviewed_events_that_overlap_are_left_and_logged():
+    out, log = _trim_case([_nf("N001", "2024-06-13 10:00", "2024-06-13 10:05"),
+                           _nf("N002", "2024-06-13 10:07", "2024-06-13 10:08")],
+                          [dict(id="N001", load="L07", kind="production_feed", start="2024-06-13 10:00",
+                                end="2024-06-13 10:05", verdict="ok", new_end="2024-06-13 10:07"),
+                           dict(id="N002", load="L07", kind="production_feed", start="2024-06-13 10:07",
+                                end="2024-06-13 10:08", verdict="ok", new_end="2024-06-13 10:09")])
+    assert len(out.non_fills) == 2
+    assert (log.action == "not_applied").sum() >= 1 and "both reviewed" in " ".join(log.detail)

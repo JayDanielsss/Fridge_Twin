@@ -110,13 +110,14 @@ class Source(Protocol):
 class SpinQuest2024:
     """The 2024 SpinQuest fridge, from the sibling Data_Analaysis store."""
 
-    def __init__(self, root: Path, cache_dir: Path | None = None):
+    def __init__(self, root: Path, cache_dir: Path | None = None, review: pd.DataFrame | None = None):
         self.root = root
         self.cache_dir = cache_dir   # logbook export cache for the labels
+        self.review = review         # the human label review (review.csv, apply_review.load_review), or None for raw labels
 
     def labels(self, ids: list[str]):
         from ..labels.pipeline import build
-        return build(self.root, loads=list(ids), cache_dir=self.cache_dir)
+        return build(self.root, loads=list(ids), cache_dir=self.cache_dir, review=self.review)
 
     def loads(self, ids: list[str]) -> pd.DataFrame:
         ld = S.target_loads(self.root, list(ids))

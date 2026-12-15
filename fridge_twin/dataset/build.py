@@ -109,8 +109,11 @@ def build_load(src: Source, load: pd.Series, lab: Labels, sp: SetpointParams = S
 
 def build_dataset(root: Path, loads, out: Path, cache_dir: Path | None = None,
                   sp: SetpointParams = SetpointParams(), source: Source | None = None,
-                  argv: list[str] | None = None) -> dict[str, Path]:
-    src = source or SpinQuest2024(root, cache_dir)
+                  argv: list[str] | None = None, review: pd.DataFrame | None = None,
+                  review_path: Path | None = None) -> dict[str, Path]:
+    """`review`: the #1 label review (review.csv) applied after detection, as `python -m fridge_twin.labels` does;
+    None gives the detector's raw labels. `review_path` is only recorded in the data card. Ignored with `source`."""
+    src = source or SpinQuest2024(root, cache_dir, review)
     loads = list(loads)
     lab = src.labels(loads)
     frames, segs = {}, []
@@ -135,6 +138,6 @@ def build_dataset(root: Path, loads, out: Path, cache_dir: Path | None = None,
     asked = rag_questions().assign(asked_at=lambda q: [(rag.get(c, t) or {}).get("asked_at", "")
                                                        for c, t in zip(q.case_id, q.question)])
     paths["card"] = write_card(merged, segments, columns_table(), out, argv, sp, root, label_params=lab.params,
-                               rag_asked=asked)
+                               rag_asked=asked, review_path=review_path if review is not None else None)
     paths["plots"] = write_plots(merged, out)[0].parent
     return paths
