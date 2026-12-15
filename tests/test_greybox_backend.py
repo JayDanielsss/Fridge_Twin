@@ -79,13 +79,13 @@ def test_channel_lists_cover_the_observations_once():
 def test_placeholder_and_replayed_channels_return_the_recorded_minute():
     f = frame(n=10)
     f["obs__ivc_torr"] = np.arange(10.0)
-    f["obs__baffle_top_ohm"] = 1000.0 + np.arange(10.0)
+    f["obs__magnet_return_slm"] = 1000.0 + np.arange(10.0)
     ep = episode(f)
     env = FillEnv(GreyBoxBackend())
     env.reset(options={"episode": ep, "setpoint_k": 1.8})
     for t in range(1, 5):
         env.step(act())
-        assert env.obs["obs__ivc_torr"] == t and env.obs["obs__baffle_top_ohm"] == 1000.0 + t
+        assert env.obs["obs__ivc_torr"] == t and env.obs["obs__magnet_return_slm"] == 1000.0 + t
 
 
 def test_valve_channels_are_the_commanded_minute_means():
