@@ -14,7 +14,7 @@ from .blackbox_helpers import bb_episode
 def test_horizon_starts_include_before_fill_and_skip_short_tails():
     s = horizon_starts(124, [50, 3], every=60, before_fill=10, min_len=6)
     assert (0, "grid") in s and (60, "grid") in s and (120, "grid") not in s
-    assert (40, "before_fill") in s and (0, "before_fill") in s
+    assert (40, "before_fill:fill") in s and (0, "before_fill:fill") in s
     assert all(124 - st - 1 >= 6 for st, _ in s)
 
 
@@ -68,3 +68,14 @@ def test_lhe_per_fill_compares_twin_and_operator_totals():
     tr = rollout_trace(ep, ReplayBackend(), EnvConfig())
     t = lhe_per_fill({ep.episode_id: tr})
     assert len(t) == 1 and np.isclose(t["operator_l"].iat[0], 6.0) and np.isclose(t["twin_l"].iat[0], 6.0)
+
+
+def test_fill_rows_at_a_horizon_come_from_rollouts_started_before_that_fill():
+    ep = bb_episode(n=300, fill_at=100, fill_len=18)
+    starts = horizon_starts(len(ep), [100], fill_types=["top_up"])
+    assert (90, "before_fill:top_up") in starts
+    traces = [(ep.episode_id, k, s, rollout_trace(cut_episode(ep, s, 180), ReplayBackend(), EnvConfig()))
+              for s, k in starts]
+    m = metrics_table({}, horizon_errors(traces), "replay")
+    top = m[m["minute_type"] == "top_up"]
+    assert set(top["horizon"]) == {"5", "30", "60", "180"} and (top["n"] == 1).all()

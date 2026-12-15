@@ -9,6 +9,7 @@ windows of an inner validation fold; the reported held-out fold never picks the 
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -200,6 +201,12 @@ def train_family(dataset_dir: Path, out_dir: Path, cfg: TwinConfig, folds: list[
     out_dir.mkdir(parents=True, exist_ok=True)
     folds_table(rec, fold_of, eps).to_csv(out_dir / "folds.csv", index=False)
     fam = out_dir / cfg.family
+    fam.mkdir(parents=True, exist_ok=True)
+    w = sample_windows(list(rec.values()), cfg.rollout_min, 4000, 0.0, np.random.default_rng(0))
+    natural = float(np.mean([np.isin(rec[e].minute_type[s + 1:s + cfg.rollout_min + 1], FILL_TYPES).any()
+                             for e, s in w])) if w else float("nan")
+    (fam / "sampling.json").write_text(json.dumps({"window_min": cfg.rollout_min, "natural_fill_share": natural,
+                                                   "fill_window_frac": cfg.fill_window_frac}) + "\n")
     for k in (range(cfg.folds) if folds is None else folds):
         kv = inner_val_fold(k, cfg.folds)
         tr = [e for e, f in fold_of.items() if f not in (k, kv)]

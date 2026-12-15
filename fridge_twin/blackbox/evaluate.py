@@ -53,11 +53,12 @@ def rollout_trace(episode: Episode, backend, cfg: EnvConfig) -> pd.DataFrame:
 
 
 def horizon_starts(ep_len: int, fill_starts: list[int], every: int = 60, before_fill: int = 10,
-                   min_len: int = 6) -> list[tuple[int, str]]:
+                   min_len: int = 6, fill_types: list[str] | None = None) -> list[tuple[int, str]]:
     """(start, kind) of the horizon rollouts: every `every` minutes ("grid") and `before_fill` minutes before each
-    fill ("before_fill"); a start needs at least `min_len` minutes after it."""
+    fill ("before_fill:<fill type>"); a start needs at least `min_len` minutes after it."""
+    types = fill_types or ["fill"] * len(fill_starts)
     out = [(s, "grid") for s in range(0, ep_len, every)]
-    out += [(max(0, s - before_fill), "before_fill") for s in fill_starts]
+    out += [(max(0, s - before_fill), f"before_fill:{t}") for s, t in zip(fill_starts, types)]
     return sorted({(s, k) for s, k in out if ep_len - s - 1 >= min_len})
 
 
@@ -89,8 +90,9 @@ def _err_row(tw: np.ndarray, pe: np.ndarray) -> dict:
 
 def metrics_table(whole: dict[str, pd.DataFrame], horizon: pd.DataFrame, family: str) -> pd.DataFrame:
     """Per episode, channel, horizon (5/30/60/180 or "episode") and minute type ("all" or one of MINUTE_TYPES):
-    twin and persistence RMSE / MAE. Fill types at a horizon come from the before-fill starts, the rest from the
-    grid starts. Rows with no scored minute are left out."""
+    twin and persistence RMSE / MAE. A fill type at a horizon is every rollout started before a fill of that type
+    (a fill lasts ~15-20 min, so minute h is often past it); the other types are the minute's type at h on the grid
+    starts. Rows with no scored minute are left out."""
     rows = []
     for eid, tr in whole.items():
         mt = tr["minute_type"].to_numpy(object)[1:]
@@ -104,10 +106,12 @@ def metrics_table(whole: dict[str, pd.DataFrame], horizon: pd.DataFrame, family:
     if len(horizon):
         hz = horizon[horizon["h"].isin(HORIZONS)]
         for (eid, c, h), g in hz.groupby(["episode", "channel", "h"]):
-            grid, bf = g[g["kind"] == "grid"], g[g["kind"] == "before_fill"]
+            grid = g[g["kind"] == "grid"]
             for t in ("all", *MINUTE_TYPES):
-                src = bf if t in FILL_TYPES else grid
-                s = src if t == "all" else src[src["minute_type"] == t]
+                if t in FILL_TYPES:
+                    s = g[g["kind"] == f"before_fill:{t}"]
+                else:
+                    s = grid if t == "all" else grid[grid["minute_type"] == t]
                 rows.append({"family": family, "episode": eid, "channel": c, "horizon": str(h), "minute_type": t,
                              **_err_row(s["twin_err"].to_numpy(float), s["persistence_err"].to_numpy(float))})
     m = pd.DataFrame(rows)
@@ -196,7 +200,7 @@ def evaluate_family(dataset_dir: Path, out_dir: Path, family: str, env_cfg: EnvC
             tr = rollout_trace(ep, BlackBoxBackend(path), env_cfg)
             tr.to_parquet(roll_dir / f"{eid}.parquet")
             whole[eid] = tr
-            for s, kind in horizon_starts(len(ep), arr.fill_start):
+            for s, kind in horizon_starts(len(ep), arr.fill_start, fill_types=arr.fill_types):
                 traces.append((eid, kind, s, rollout_trace(cut_episode(ep, s, max(HORIZONS)),
                                                            BlackBoxBackend(path), env_cfg)))
             one_step.append(one_step_errors(model, scaler, med, arr).assign(episode=eid))
