@@ -138,10 +138,15 @@ def context_columns(frame: pd.DataFrame) -> np.ndarray:
 
 
 def separator_track(frame: pd.DataFrame) -> np.ndarray:
-    """Separator set point per minute: forward-filled, 0 before the first reading (as ReplayPolicy)."""
+    """Separator set point per minute as `ReplayPolicy` commands it: forward-filled, snapped to the allowed set
+    points, the first set point (0 slm) before any reading."""
+    from ..env.config import SEPARATOR_SETPOINTS_SLM
     if "act__sep_setpoint_slm" not in frame:
-        return np.zeros(len(frame))
-    return pd.to_numeric(frame["act__sep_setpoint_slm"], errors="coerce").ffill().fillna(0.0).to_numpy(float)
+        return np.full(len(frame), SEPARATOR_SETPOINTS_SLM[0])
+    v = pd.to_numeric(frame["act__sep_setpoint_slm"], errors="coerce").ffill().to_numpy(float)
+    sp = np.asarray(SEPARATOR_SETPOINTS_SLM, float)
+    out = sp[np.argmin(np.abs(np.nan_to_num(v, nan=sp[0])[:, None] - sp[None, :]), axis=1)]
+    return out
 
 
 def episode_arrays(ep: Episode, valves: ValveTrack | None) -> EpisodeArrays:
