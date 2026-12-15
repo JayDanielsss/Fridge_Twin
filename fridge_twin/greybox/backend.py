@@ -16,7 +16,7 @@ from ..env.backend import StepInput, StepOutput
 from ..env.core import fridge_pressure_torr as recorded_fridge_pressure
 from ..env.episodes import OBS_CHANNELS, Episode
 from ..labels.wet import HX_BOT_THRESHOLD
-from . import column, helium
+from . import column, helium, wall
 from .params import GreyBoxParams, load_params
 from .physics import Drive, State, advance_minute, column_volume_l, nose_pct
 
@@ -102,13 +102,15 @@ class GreyBoxBackend:
             t = DEFAULT_T_BATH_K if math.isnan(pf) else (T_MAX if pf > 100.0 else T_MIN)
         v = reset_column_l(obs, t, p)
         m_col = v * 1e-3 * helium.rho_l(t)
-        m_gas = 0.0
-        if m_col <= p.wet_threshold_kg:                   # dry nose: the fridge gas at the recorded pressure
-            m_col = 0.0
-            pf = _nan0(recorded_fridge_pressure(obs))
-            m_gas = pf * helium.PA_PER_TORR * p.fridge_gas_volume_l * 1e-3 * helium.M_HE / (helium.R_GAS * t)
+        t_wall = t                                        # wet: the wall sits in the bath (#39)
+        m_gas = wall.holdup_kg(helium.p_sat_torr(t), t, p)  # the vapour above it
+        if m_col <= p.wet_threshold_kg:                   # dry nose: the wall from Ann-Plate Top's dry curve, the
+            m_col = 0.0                                   # fridge gas at the recorded pressure and T_wall
+            t_apt = wall.ann_plate_top_dry_t_k(obs.get("obs__ann_plate_top_ohm", math.nan))
+            t_wall = t if math.isnan(t_apt) else t_apt
+            m_gas = wall.holdup_kg(_nan0(recorded_fridge_pressure(obs)), t_wall, p)
         self.state = State(m_sep=p.sep_max_kg, m_col=m_col, t_bath=t, m_gas=m_gas,
-                           f_sep=_nan0(obs.get("obs__separator_return_slm")))
+                           f_sep=_nan0(obs.get("obs__separator_return_slm")), t_wall=t_wall)
         self.valves = {"rv": _nan0(obs.get("act__rv_pos_turns")), "bv": _nan0(obs.get("act__bv_pos_turns")),
                        "gvb": _nan0(obs.get("act__gvb_pos_turns"))}
         mag = episode.context_at(0)["magnet_return_torr"]
@@ -148,6 +150,7 @@ class GreyBoxBackend:
                   "magnet_out_kg": r.magnet_out_kg, "main_pumped_kg": r.main_pumped_kg,
                   "separator_gas_kg": r.separator_gas_kg, "run_kg": r.run_kg, "bypass_kg": r.bypass_kg,
                   "q_leak_w": r.q_leak_w, "s_eff_lmin": r.s_eff_lmin, "valve_dp_torr": r.valve_dp_torr,
-                  "column_height_in": column.height_in(r.v_col_l)}
+                  "column_height_in": column.height_in(r.v_col_l),
+                  "t_wall_k": s.t_wall, "wall_boil_kg": r.wall_boil_kg, "relief_kg": r.relief_kg}   # #39
         lhe = r.magnet_out_kg / helium.RHO_DRAW_KG_M3 * 1000.0
         return StepOutput(obs={c: float(obs[c]) for c in OBS_CHANNELS}, lhe_drawn=lhe, extras=extras)

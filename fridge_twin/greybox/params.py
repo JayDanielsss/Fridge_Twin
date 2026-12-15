@@ -88,6 +88,31 @@ class GreyBoxParams:
                                             # at ~10 Torr in fills (train); a constant C cannot do all three.
                                             # Infinity recovers the spec's pressure-independent C_gvb(theta).
     fridge_gas_volume_l: float = 22.4       # ASME paper: shell + nose 0.79 ft3 (the dry-column gas volume)
+    relief_torr: float = 785.9              # P&ID: fridge relief CV-104-He, 0.5 psig to atmosphere (760 + 25.9 Torr):
+                                            # caps the fridge pressure when the pumps cannot take the boil-off (#39)
+
+    # ---------------------------------------------------------------- wall node (#39): nose, HX tubing, lower shell
+    wall_k3_j_k4: float = 3.0e-3            # C_wall = k3 T^3 + k1 T. train: F001 (cold fill, Jun 6 20:11-20:16) pumped
+                                            # ~73 g through Main Return before liquid reached Ann-Plate Top; at
+                                            # ~210 J/g (boil + warm the vapour to ~40 K) that is ~15 kJ, the enthalpy
+                                            # k3 T^4/4 of a wall at ~70 K (Ann-Plate Top 1022 ohm) for k3 ~ 2.5e-3.
+                                            # Also gives F041's ~10 min cooldown from 38 K (Cernox) at rv 2 turns.
+    wall_k1_j_k2: float = 0.0               # linear term, for warm starts if T^3 alone cannot cover them (spec); off
+    wall_h_w_k: float = 20.0                # h_wall: film boiling of liquid on the warm wall. Big enough that a 3-turn
+                                            # bypass (~1 g/s) boils away until the wall is within ~2 K of the liquid
+                                            # (h > m c_p): no liquid collects on a warm wall (spec); ~0.02 W/(cm2 K)
+                                            # film boiling over ~1000 cm2 of nose and HX
+    wall_leak_w: float = 0.5                # heat into the dry wall. train: after B03 (Jun 15 18:38, valves shut,
+                                            # nose dry) the Cernox warms 45.9 -> 50.5 K in 50 min: C(48 K) dT/dt with
+                                            # k3 = 3e-3 is ~0.5 W. While wet the bath's Q_leak applies instead.
+    wall_gas_effectiveness: float = 0.2     # share of its boil-and-warm capacity the run valve's vapour takes from the
+                                            # wall. train: F042 (Jun 15 19:00, rv 1 turn, ~50 K, a few slm) left the
+                                            # Cernox flat for 30 min (cooling <= the 0.5 W leak), while F041 (rv 2
+                                            # turns, ~28 slm, 38 K) cooled the wall in ~10 min: ~0.2 fits both, and
+                                            # keeps E001's 11 h of vapour cooling (rv 0.3-0.85 turns) from filling.
+    wall_lock_lo_k: float = 5.0             # vapour lock of the run path: liquid passes the HX coil below lo, gas
+    wall_lock_hi_k: float = 8.0             # above hi (smoothstep between). lo just above the 4.2 K boiling point of
+                                            # the ~1 atm separator liquid; the 3 K width keeps the handover smooth.
 
     # ---------------------------------------------------------------- nose level probe
     probe_bottom_l: float = 0.0             # nose % maps linearly on V_col between these (spec prior 0 and 2.4 L)
@@ -113,6 +138,10 @@ class GreyBoxParams:
             raise ValueError("q0, q0 + q1 and du must be >= 0, and the sub-step must divide 60 s")
         if self.probe_top_l <= self.probe_bottom_l:
             raise ValueError("probe_top_l must be above probe_bottom_l")
+        if min(self.wall_k3_j_k4, self.wall_k1_j_k2, self.wall_h_w_k, self.wall_leak_w) < 0 \
+                or self.wall_k3_j_k4 + self.wall_k1_j_k2 <= 0 or not 0.0 <= self.wall_gas_effectiveness <= 1.0 \
+                or self.wall_lock_hi_k <= self.wall_lock_lo_k:
+            raise ValueError("wall: k3, k1, h, leak >= 0 with k3 + k1 > 0, gas effectiveness in [0, 1], lock lo < hi")
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "outputs" / "greybox" / "params.json"
